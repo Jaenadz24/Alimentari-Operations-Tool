@@ -1,0 +1,13 @@
+# Only the Apps Script code is sent to Google. Everything else (guides, package files, node_modules) stays local.
+**/**
+!*.gs
+!*.html
+!appsscript.json
+node_modules/**
+
+# The Sign-in app is a separate Apps Script project (see signin-app/README.md)
+signin-app/**
+
+# GitHub Pages scanner page: uploaded to GitHub, not to Apps Script
+github-pages/**
+_backup_before_barcode/**

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Oswald:wght@500;600&display=swap" rel="stylesheet">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="busy-bar"><i></i></div>
+
+  <div id="splash">
+    <div class="wordmark big">ALIMENTARI</div>
+    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i id="splash-bar"></i></div>
+    <div class="splash-pct" id="splash-pct">0%</div>
+    <div class="splash-msg" id="splash-msg">Starting…</div>
+  </div>
+
+  <script>
+    /* Splash progress — runs before the app code so it also reports problems loading the app itself. */
+    (function () {
+      var pct = 0, target = 15, done = false, started = Date.now();
+      var bar = document.getElementById('splash-bar');
+      var pctEl = document.getElementById('splash-pct');
+      var msg = document.getElementById('splash-msg');
+      function paint() {
+        bar.style.width = pct + '%';
+        pctEl.textContent = Math.round(pct) + '%';
+        bar.parentNode.setAttribute('aria-valuenow', Math.round(pct));
+      }
+      // Ease toward the current target; creep slowly past it so the bar never looks frozen.
+      var timer = setInterval(function () {
+        if (done) return;
+        if (pct < target) pct += Math.max(0.4, (target - pct) * 0.08);
+        else if (pct < 95) pct += 0.05;
+        paint();
+        var secs = (Date.now() - started) / 1000;
+        if (secs > 25 && !window.__splashSlow) {
+          window.__splashSlow = true;
+          msg.innerHTML += '<br><span class="small">Taking longer than usual. The first load after a deploy can take up to 30 seconds. ' +
+            'If it never finishes, reload the page.</span>';
+        }
+      }, 60);
+      window.__splash = {
+        step: function (p, text) { if (done) return; target = Math.max(target, p); if (text) msg.textContent = text; },
+        finish: function () {
+          done = true; pct = 100; paint(); clearInterval(timer);
+          setTimeout(function () { document.getElementById('splash').hidden = true; }, 250);
+        },
+        fail: function (text) {
+          done = true; clearInterval(timer);
+          bar.parentNode.classList.add('err');
+          msg.className = 'splash-msg err';
+          msg.textContent = text;
+        },
+      };
+      // A syntax error in App / AppInventory (e.g., a partial paste) would otherwise leave the splash spinning forever.
+      window.addEventListener('error', function (e) {
+        if (document.getElementById('app').hidden) {
+          window.__splash.fail('The app code failed to load: ' + e.message +
+            '. Re-paste App.html and AppInventory.html in full, save, and deploy a new version.');
+        }
+      });
+      window.__splash.step(15, 'Loading app…');
+    })();
+  </script>
+
+  <div id="login" hidden></div>
+  <div id="id-pass" data-v="<?= idPass ?>" hidden></div>
+
+  <div id="app" hidden>
+    <aside id="sidebar">
+      <div class="brand" id="brand"></div>
+      <nav id="nav"></nav>
+      <div class="side-foot" id="side-foot"></div>
+    </aside>
+    <div id="scrim"></div>
+    <main>
+      <header id="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" aria-label="Menu">☰</button>
+        <h1 id="page-title">Dashboard</h1>
+        <div class="top-actions" id="top-actions"></div>
+        <div class="user-chip" id="user-chip"></div>
+      </header>
+      <section id="view"></section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+
+  <?!= include('App'); ?>
+  <?!= include('AppInventory'); ?>
+  <?!= include('Scanner'); ?>
+</body>
+</html>

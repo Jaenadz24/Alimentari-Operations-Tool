@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#8E1F1F">
+<title>Alimentari Scanner</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Oswald:wght@500&display=swap" rel="stylesheet">
+<style>
+  :root { --maroon: #8E1F1F; --maroon-dark: #6B1414; --maroon-soft: #F6E3DC; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #111; color: #fff; font-family: Inter, system-ui, sans-serif; -webkit-tap-highlight-color: transparent; }
+  header { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--maroon); position: sticky; top: 0; z-index: 5; }
+  header .brand { font-family: Oswald, 'Arial Narrow', sans-serif; font-size: 13px; letter-spacing: .12em; background: #fff; color: var(--maroon); padding: 2px 7px; border-radius: 3px; }
+  header h1 { flex: 1; margin: 0; font-family: Oswald, sans-serif; font-weight: 500; font-size: 19px; letter-spacing: .02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status { padding: 8px 14px; font-size: 13px; background: #000; color: #ccc; display: flex; align-items: center; gap: 8px; }
+  .status .dot { width: 9px; height: 9px; border-radius: 50%; background: #666; flex-shrink: 0; }
+  .status.ok .dot { background: #fff; box-shadow: 0 0 0 3px rgba(255,255,255,.25); }
+  .status.bad { background: var(--maroon); color: #fff; }
+  .status.bad .dot { background: #fff; }
+  .cam { position: relative; background: #000; min-height: 260px; }
+  #reader { width: 100%; }
+  #reader video { width: 100% !important; max-height: 58vh; object-fit: cover; display: block; }
+  #reader img { display: none; }
+  .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 20px; background: #000; line-height: 1.45; font-size: 14px; color: #ddd; }
+  .overlay[hidden] { display: none; }
+  .overlay b { color: #fff; font-size: 16px; }
+  .flash { position: absolute; inset: 0; pointer-events: none; border: 5px solid transparent; transition: border-color .15s; }
+  .flash.ok { border-color: #fff; } .flash.bad { border-color: var(--maroon); }
+  .btn { font: inherit; font-weight: 600; font-size: 14px; border-radius: 8px; padding: 10px 14px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; }
+  .btn.big { font-size: 17px; padding: 14px 24px; background: var(--maroon); border-color: var(--maroon); }
+  .btn.white { background: #fff; color: #111; border-color: #fff; }
+  .btn.on { background: #fff; color: #111; }
+  .btn[hidden] { display: none; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px 0; }
+  form { display: flex; gap: 8px; padding: 10px 14px; }
+  form input { flex: 1; font: inherit; font-size: 15px; padding: 10px 12px; border-radius: 8px; border: 1px solid #fff; background: #fff; color: #111; min-width: 0; }
+  form .btn { background: var(--maroon); border-color: var(--maroon); }
+  .hint { padding: 0 14px 6px; font-size: 13px; color: #aaa; line-height: 1.4; }
+  .feed { padding: 4px 14px 110px; display: flex; flex-direction: column; gap: 6px; }
+  .item { display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px; border-radius: 8px; background: #1d1d1d; font-size: 14px; line-height: 1.35; }
+  .item i { font-style: normal; font-weight: 700; width: 18px; text-align: center; flex-shrink: 0; }
+  .item.bad { background: var(--maroon); }
+  .item.wait { opacity: .75; }
+  .item .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #aaa; }
+  .item.bad .code { color: #f3d6d6; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 10px; padding: 12px 14px calc(12px + env(safe-area-inset-bottom)); background: #000; border-top: 1px solid #2a2a2a; }
+  footer span { flex: 1; font-size: 13.5px; color: #ccc; }
+</style>
+</head>
+<body>
+<header><span class="brand">ALIMENTARI</span><h1 id="title">Scanner</h1></header>
+<div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting…</span></div>
+
+<div class="cam">
+  <div id="reader"></div>
+  <div class="flash" id="flash"></div>
+  <div class="overlay" id="overlay">
+    <b>Ready to scan</b>
+    <div>Point the back camera at the barcode. Each scan is sent to the app.</div>
+    <button class="btn big" id="start">📹 Start camera</button>
+  </div>
+</div>
+
+<div class="tools">
+  <button class="btn" id="switch" hidden>⇄ Switch camera</button>
+  <button class="btn" id="torch" hidden>🔦 Light</button>
+  <button class="btn" id="pause" hidden>⏸ Pause</button>
+</div>
+<form id="manual" autocomplete="off">
+  <input id="manual-code" placeholder="Type a code if the label won't scan" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button class="btn" type="submit">Send</button>
+</form>
+<div class="hint" id="hint"></div>
+<div class="feed" id="feed"></div>
+
+<footer><span id="count">Nothing scanned yet.</span><button class="btn white" id="done">Done · back to app</button></footer>
+<div id="file-reader" hidden></div>
+
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+/* Alimentari live barcode scanner.
+   Opened from the Alimentari Inventory app (Apps Script blocks the camera inside the app).
+   The link carries #sid=<scan session>&api=<web app /exec URL>&title=&hint=.
+   Every scan goes (1) straight to the app tab when the browser allows it, and (2) to the
+   web app's doPost, which the app polls — so scans arrive even if (1) is blocked. */
+(function () {
+  const P = new URLSearchParams(location.hash.slice(1));
+  const SID = (P.get('sid') || '').toLowerCase();
+  const API = P.get('api') || '';
+  const linked = /^[a-f0-9]{40}$/.test(SID) && /^https:\/\/script\.google\.com\//.test(API);
+  const $ = id => document.getElementById(id);
+  $('title').textContent = P.get('title') || 'Scanner';
+  document.title = (P.get('title') || 'Scanner') + ' · Alimentari';
+  $('hint').textContent = P.get('hint') || '';
+
+  /* ---------- status ---------- */
+  let direct = false, serverOk = false, serverFail = false, expired = false;
+  function paintStatus() {
+    const el = $('status'), t = $('status-text');
+    el.className = 'status';
+    if (!linked) { t.textContent = 'Test mode: open the scanner from the app’s Scan button to send items.'; return; }
+    if (expired) { el.className = 'status bad'; t.textContent = 'Session ended. Close this tab and tap Scan again in the app.'; return; }
+    if (serverFail && !direct) { el.className = 'status bad'; t.textContent = 'Can’t reach the app. Check the internet; scans are kept and retried.'; return; }
+    if (direct || serverOk) { el.className = 'status ok'; t.textContent = 'Linked to the app ✓ Scans are added automatically.'; return; }
+    t.textContent = 'Connecting to the app…';
+  }
+  paintStatus();
+
+  /* ---------- feed ---------- */
+  const items = {};   // n -> {el, final}
+  let n = 0, okCount = 0, badCount = 0;
+  function paintCount() {
+    $('count').textContent = n ? (n + ' scanned' + (badCount ? ' · ' + badCount + ' flagged' : '')) : 'Nothing scanned yet.';
+  }
+  function addItem(num, code) {
+    const el = document.createElement('div');
+    el.className = 'item wait';
+    el.innerHTML = '<i>…</i><div><div class="txt"></div><div class="code"></div></div>';
+    el.querySelector('.txt').textContent = linked ? 'Sending…' : 'Scanned (test mode)';
+    el.querySelector('.code').textContent = code;
+    $('feed').insertBefore(el, $('feed').firstChild);
+    items[num] = { el: el, final: false, bad: false };
+    if (!linked) setItem(num, true, 'Scanned (test mode, not sent)', true);
+  }
+  function setItem(num, ok, text, final) {
+    const it = items[num];
+    if (!it || (it.final && !final)) return;
+    it.final = it.final || !!final;
+    it.el.className = 'item ' + (ok ? 'ok' : 'bad');
+    it.el.querySelector('i').textContent = ok ? '✓' : '!';
+    it.el.querySelector('.txt').textContent = text;
+    if (!ok && !it.bad) { it.bad = true; badCount++; }
+    if (ok && it.bad) { it.bad = false; badCount--; }
+    paintCount();
+  }
+
+  /* ---------- feedback ---------- */
+  let audio = null;
+  function beep(ok) {
+    try {
+      if (navigator.vibrate) navigator.vibrate(ok ? 60 : [80, 60, 80]);
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      if (audio.state === 'suspended') audio.resume();
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'square'; o.frequency.value = ok ? 1500 : 320; g.gain.value = 0.06;
+      o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + (ok ? 0.09 : 0.25));
+    } catch (e) { /* no sound */ }
+    $('flash').className = 'flash ' + (ok ? 'ok' : 'bad');
+    setTimeout(() => { $('flash').className = 'flash'; }, 450);
+  }
+
+  /* ---------- channel 1: straight to the app tab ---------- */
+  const app = window.opener;
+  function toApp(msg) { try { if (app && !app.closed) app.postMessage(Object.assign({ sid: SID }, msg), '*'); } catch (e) { /* not reachable */ } }
+  window.addEventListener('message', e => {
+    const d = e.data;
+    if (!d || d.sid !== SID) return;
+    if (d.type === 'alimentari-hello-ack') { direct = true; paintStatus(); }
+    if (d.type === 'alimentari-result') {
+      setItem(d.n, !!d.ok, d.text, true);
+      if (!d.ok) beep(false);
+    }
+  });
+  if (linked) { toApp({ type: 'alimentari-hello' }); setTimeout(() => toApp({ type: 'alimentari-hello' }), 1500); }
+
+  /* ---------- channel 2: through the web app (always works with internet) ---------- */
+  const queue = [];
+  let sending = false;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function post(body, opaque) {
+    const r = await fetch(API, { method: 'POST', mode: opaque ? 'no-cors' : 'cors', redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+    return opaque ? { ok: true, opaque: true } : r.json();
+  }
+  async function pump() {
+    if (sending || !linked) return;
+    sending = true;
+    while (queue.length && !expired) {
+      const it = queue[0];
+      try {
+        const j = await post({ sid: SID, n: it.n, code: it.code }, it.tries >= 3);
+        if (j.expired) { expired = true; paintStatus(); break; }
+        if (!j.ok) throw new Error(j.error || 'Not accepted');
+        queue.shift();
+        serverOk = true; serverFail = false; paintStatus();
+        if (!j.opaque) setItem(it.n, true, j.known ? j.name : 'Sent · barcode not on any product yet (link it in the app)', false);
+        else setItem(it.n, true, 'Sent', false);
+      } catch (e) {
+        it.tries = (it.tries || 0) + 1;
+        if (it.tries >= 6) { serverFail = true; paintStatus(); }
+        await sleep(Math.min(8000, 1000 * it.tries));
+      }
+    }
+    sending = false;
+  }
+  if (linked) post({ sid: SID, ping: true }).then(j => {
+    if (j && j.expired) expired = true; else if (j && j.ok) serverOk = true;
+    paintStatus();
+  }).catch(() => { /* the first scan retries */ });
+
+  function send(code) {
+    code = String(code || '').trim();
+    if (!code) return;
+    n++;
+    addItem(n, code);
+    paintCount();
+    beep(true);
+    if (!linked) return;
+    toApp({ type: 'alimentari-scan', n: n, code: code });
+    queue.push({ n: n, code: code, tries: 0 });
+    pump();
+  }
+
+  /* ---------- camera ---------- */
+  const F = window.Html5QrcodeSupportedFormats || {};
+  const formats = ['EAN_13', 'EAN_8', 'UPC_A', 'UPC_E', 'CODE_128', 'CODE_39', 'CODE_93', 'ITF', 'CODABAR', 'QR_CODE', 'DATA_MATRIX']
+    .map(k => F[k]).filter(v => v !== undefined);
+  let cam = null, running = false, paused = false, cameras = [], camIndex = -1, torchOn = false;
+  let lastCode = '', lastAt = 0, cooldownUntil = 0;
+
+  function onDecoded(text) {
+    const now = Date.now();
+    if (paused || now < cooldownUntil) return;
+    if (text === lastCode && now - lastAt < 2500) return;   // same label still in view
+    lastCode = text; lastAt = now; cooldownUntil = now + 1100;
+    send(text);
+  }
+
+  function showOverlay(html, button) {
+    const o = $('overlay');
+    o.innerHTML = html + (button ? '<button class="btn big" id="start">' + button + '</button>' : '');
+    o.hidden = false;
+    const b = $('start'); if (b) b.onclick = startCam;
+  }
+
+  async function startCam() {
+    if (!window.Html5Qrcode) { showOverlay('<b>The scanner could not load.</b><div>Check the internet connection, then reload this page.</div>', ''); return; }
+    showOverlay('<b>Starting camera…</b><div>Tap <b>Allow</b> if the phone asks for the camera.</div>', '');
+    try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if (audio.state === 'suspended') audio.resume(); }
+    catch (e) { /* no sound */ }   // unlock sound with this tap
+    try {
+      if (!cam) cam = new Html5Qrcode('reader', { formatsToSupport: formats, verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      if (running) { try { await cam.stop(); } catch (e) { /* ignore */ } running = false; }
+      const source = camIndex >= 0 && cameras[camIndex] ? cameras[camIndex].id : { facingMode: 'environment' };
+      await cam.start(source, {
+        fps: 12, disableFlip: true,
+        qrbox: (w, h) => ({ width: Math.max(160, Math.floor(w * 0.86)), height: Math.max(110, Math.floor(Math.min(h * 0.5, w * 0.55))) }),
+      }, onDecoded, () => {});
+      running = true;
+      $('overlay').hidden = true;
+      $('pause').hidden = false;
+      if (!cameras.length) { try { cameras = await Html5Qrcode.getCameras(); } catch (e) { cameras = []; } }
+      $('switch').hidden = cameras.length < 2;
+      try { $('torch').hidden = !(cam.getRunningTrackCapabilities() || {}).torch; } catch (e) { $('torch').hidden = true; }
+    } catch (err) {
+      running = false;
+      const m = String(err && err.message ? err.message : err);
+      if (/NotAllowed|Permission|denied/i.test(m)) {
+        showOverlay('<b>Camera access was blocked.</b><div><b>Android (Chrome):</b> tap the icon left of the address bar → Permissions → Camera → Allow.<br>' +
+          '<b>iPhone (Safari):</b> tap <b>aA</b> → Website Settings → Camera → Allow.</div>', '↻ Try again');
+      } else if (/NotReadable|in use|Could not start/i.test(m)) {
+        showOverlay('<b>The camera is busy.</b><div>Close other apps or tabs using the camera, then try again.</div>', '↻ Try again');
+      } else {
+        showOverlay('<b>The camera could not start.</b><div>' + m.replace(/[<>&]/g, '') + '</div>', '↻ Try again');
+      }
+    }
+  }
+
+  $('start').onclick = startCam;
+  $('switch').onclick = () => { if (cameras.length) { camIndex = ((camIndex >= 0 ? camIndex : 0) + 1) % cameras.length; startCam(); } };
+  $('torch').onclick = async () => {
+    try { torchOn = !torchOn; await cam.applyVideoConstraints({ advanced: [{ torch: torchOn }] }); $('torch').classList.toggle('on', torchOn); }
+    catch (e) { torchOn = false; }
+  };
+  $('pause').onclick = () => {
+    paused = !paused;
+    $('pause').textContent = paused ? '▶ Resume' : '⏸ Pause';
+    $('pause').classList.toggle('on', paused);
+  };
+  $('manual').onsubmit = e => { e.preventDefault(); const v = $('manual-code').value; $('manual-code').value = ''; send(v); };
+
+  /* ---------- done ---------- */
+  $('done').onclick = async () => {
+    if (queue.length) {
+      $('count').textContent = 'Sending the last ' + queue.length + ' scan(s)…';
+      for (let i = 0; i < 40 && queue.length && !expired; i++) await sleep(250);
+    }
+    if (running) { try { await cam.stop(); } catch (e) { /* ignore */ } }
+    window.close();   // works when the app opened this tab
+    setTimeout(() => {
+      showOverlay('<b>All done.</b><div>Switch back to the <b>Alimentari</b> tab. Your scans are already there.</div>', '📹 Scan more');
+      $('count').textContent = n + ' scanned. You can close this tab.';
+    }, 300);
+  };
+  window.addEventListener('beforeunload', e => { if (queue.length) { e.preventDefault(); e.returnValue = ''; } });
+
+  startCam();   // most phones start right away; if not, the Start camera button is shown
+})();
+</script>
+</body>
+</html>

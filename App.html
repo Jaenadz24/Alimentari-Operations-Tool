@@ -1,0 +1,1886 @@
+<script>
+/* =====================================================================
+   ALIMENTARI INVENTORY SYSTEM — web app (core, dashboard, orders, dispatch)
+   ===================================================================== */
+
+const S = { boot: null, route: 'dashboard', params: {}, cache: {}, refresh: null, orderModal: null };
+
+const NAV = [
+  { group: 'Overview' },
+  { id: 'dashboard', label: 'Dashboard', ico: '◆' },
+  { group: 'Orders' },
+  { id: 'orders', label: 'Orders', ico: '▤' },
+  { id: 'dispatch', label: 'Dispatch Tracker', ico: '➜' },
+  { id: 'dispatchHistory', label: 'Dispatch History', ico: '☰' },
+  { group: 'Inventory' },
+  { id: 'receiving', label: 'Incoming Stocks', ico: '⇣' },
+  { id: 'inventory', label: 'Stock on Hand', ico: '▦' },   // everyone can check stock levels
+  { id: 'setaside', label: 'Damaged / Expired', ico: '!' },
+  { id: 'counts', label: 'Month-End & Spot Checks', ico: '✓' },
+  { id: 'movements', label: 'Stock Movements', ico: '⇅' },
+  { id: 'kitchen', label: 'Kitchen Pull-outs', ico: '⚖' },
+  { group: 'Master Data' },
+  { id: 'products', label: 'Products', ico: '▣' },
+  { id: 'clients', label: 'Clients', ico: '◉' },
+  { id: 'suppliers', label: 'Suppliers', ico: '⛟' },
+  // PIN-locked pages: everyone sees them in the menu; only Admin / OM / GM can open them, with their PIN
+  { id: 'users', label: 'Users & Roles', ico: '◎', pin: true },
+  { id: 'datamgmt', label: 'Data Management', ico: '⌫', pin: true },
+];
+
+const VIEWS = {}; // filled below and in AppInventory
+
+/* ---------------- helpers ---------------- */
+
+function esc(s) {
+  return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function can(p) { return !!S.boot && S.boot.perms.indexOf(p) !== -1; }
+/** True if the signed-in role may open this page (pages with a perm in NAV are hidden from other roles).
+    View-only roles (Sales) may open only the pages listed for them in S.boot.pages. */
+function canRoute(route) {
+  if (S.boot && S.boot.pages && S.boot.pages.indexOf(route) === -1) return false;
+  const n = NAV.find(x => x.id === route);
+  return !n || !n.perm || can(n.perm);
+}
+/** First page after sign-in: the Dashboard, or the first allowed page for view-only roles. */
+function homeRoute() { return canRoute('dashboard') ? 'dashboard' : S.boot.pages[0]; }
+function num(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
+
+/* ---------- measurement library (same table as Units.gs, sent in bootstrap) ---------- */
+function U() { return (S.boot && S.boot.units) || { defs: {}, choices: { mass: [], volume: [], count: [] }, base: {} }; }
+function unitKey(u) { return String(u || '').toLowerCase().replace(/[.\s]/g, ''); }
+function unitDef(u) { return U().defs[unitKey(u)] || null; }
+function unitLabel(u) { const d = unitDef(u); return d ? d.label : u; }
+/** 1.5, 'kg' -> 1500 (base g); null if the unit is unknown. */
+function toBase(q, u) { const d = unitDef(u); return d ? num(q) * d.f : null; }
+function roundQ(n, dp) { const p = Math.pow(10, dp === undefined ? 3 : dp); return Math.round(n * p) / p; }
+/** 1500, 'mass' -> "1.5 kg"; 650 -> "650 g"; 2250, 'volume' -> "2.25 L". */
+function fmtBase(base, dim) {
+  base = num(base);
+  if (dim === 'mass') return Math.abs(base) >= 1000 ? qty(roundQ(base / 1000)) + ' kg' : qty(roundQ(base, 1)) + ' g';
+  if (dim === 'volume') return Math.abs(base) >= 1000 ? qty(roundQ(base / 1000)) + ' L' : qty(roundQ(base, 1)) + ' ml';
+  return qty(roundQ(base, 2)) + ' pc';
+}
+/** <select> of the units for one dimension (mass / volume / count). */
+function unitSelectHtml(id, dim, value, attrs) {
+  const keys = U().choices[dim] || [];
+  return selectHtml(id, keys.map(k => [k, unitLabel(k)]), value || keys[0] || '', attrs);
+}
+/** "750 ml per btl" for a product content object from the server. */
+function contentText(c) { return c ? c.label + ' per ' + c.per : ''; }
+function money(n) {
+  return (S.boot ? S.boot.settings.currency : '') + num(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function qty(n) { return num(n).toLocaleString('en-US', { maximumFractionDigits: 2 }); }
+function niceDate(s) {
+  if (!s) return '—';
+  const m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}:\d{2}))?/);
+  if (!m) return esc(s);
+  const d = new Date(+m[1], +m[2] - 1, +m[3]);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) + (m[4] ? ' ' + m[4] : '');
+}
+function debounce(fn, ms) { let t; return function () { clearTimeout(t); const a = arguments; t = setTimeout(() => fn.apply(null, a), ms); }; }
+function loadingHtml(msg) { return '<div class="loading"><div class="spinner"></div>' + esc(msg || 'Loading…') + '</div>'; }
+function rolesFor(perm) {
+  const list = (S.boot.permRoles[perm] || []).concat((S.boot.noSuperPerms || []).indexOf(perm) === -1 ? S.boot.superRoles : []);
+  return list.filter((r, i) => list.indexOf(r) === i).map(r => S.boot.roles[r] || r).join(', ');
+}
+
+let PENDING = 0;
+function busy(delta) {
+  PENDING = Math.max(0, PENDING + delta);
+  document.body.classList.toggle('busy', PENDING > 0);
+}
+
+/* ---------- session token (kept in this browser so a reload stays signed in) ---------- */
+
+const TOKEN_KEY = 'alimentari_token';
+const NO_GOOGLE_KEY = 'alimentari_no_google';   // set on sign-out so "Continue with Google" isn't automatic
+const SESSION_ERR = 'SESSION_EXPIRED:';
+function store(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(key);
+    if (value === null) localStorage.removeItem(key); else localStorage.setItem(key, value);
+  } catch (e) { /* storage blocked: the session lasts until the page is closed */ }
+  return null;
+}
+let TOKEN = store(TOKEN_KEY) || '';
+function setToken(t) { TOKEN = t || ''; store(TOKEN_KEY, TOKEN || null); }
+
+function call(name, payload) {
+  busy(1);
+  return new Promise((resolve, reject) => {
+    google.script.run
+      .withSuccessHandler(res => {
+        busy(-1);
+        let r;
+        try { r = JSON.parse(res); } catch (e) { reject(new Error('Unexpected server response.')); return; }
+        if (r.ok) { resolve(r.data); return; }
+        const msg = String(r.error || '');
+        const pinSetup = msg.indexOf('PIN_SETUP:') === 0;
+        if (pinSetup || msg.indexOf('PIN_REQUIRED:') === 0) {
+          // locked step: ask for the PIN, then send the same request again
+          pinPrompt(pinSetup).then(() => call(name, payload)).then(resolve, reject);
+          return;
+        }
+        if (msg.indexOf(SESSION_ERR) === 0) {
+          const err = new Error(msg.slice(SESSION_ERR.length).trim() || 'Please sign in.');
+          err.session = true;
+          if (S.boot) showLogin(err.message);   // signed out while using the app
+          reject(err);
+          return;
+        }
+        reject(new Error(msg));
+      })
+      .withFailureHandler(err => { busy(-1); reject(new Error(err && err.message ? err.message : String(err))); })
+      .api(name, Object.assign({}, payload || {}, { __token: TOKEN }, S.viewAs ? { __viewAs: S.viewAs } : {}));
+  });
+}
+
+function toast(msg, type) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type || '');
+  el.textContent = msg;
+  document.getElementById('toast-root').appendChild(el);
+  setTimeout(() => el.remove(), type === 'bad' ? 9000 : 4500);
+}
+
+/** Modal. actions: [{label, cls, onClick(el, close) -> promise; return false to keep open}] */
+function openModal(opts) {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-wrap';
+  wrap.innerHTML = '<div class="modal ' + (opts.wide ? 'wide' : '') + '" role="dialog" aria-modal="true">' +
+    '<div class="modal-head"><h3></h3><button class="icon-btn" data-close aria-label="Close">×</button></div>' +
+    '<div class="modal-body"></div><div class="modal-foot"></div></div>';
+  const el = wrap.querySelector('.modal');
+  const body = wrap.querySelector('.modal-body');
+  const foot = wrap.querySelector('.modal-foot');
+  wrap.querySelector('h3').textContent = opts.title || '';
+  body.innerHTML = opts.body || '';
+  const api = {
+    el: el, body: body,
+    close: () => wrap.remove(),
+    setBody: html => { body.innerHTML = html; },
+    setTitle: t => { wrap.querySelector('h3').textContent = t; },
+    setActions: actions => {
+      foot.innerHTML = '';
+      foot.hidden = !actions || !actions.length;
+      (actions || []).forEach(a => {
+        const b = document.createElement('button');
+        b.className = 'btn ' + (a.cls || '');
+        b.textContent = a.label;
+        b.onclick = async () => {
+          if (!a.onClick) { api.close(); return; }
+          const btns = foot.querySelectorAll('button');
+          btns.forEach(x => { x.disabled = true; });
+          const old = b.textContent;
+          b.textContent = 'Working…';
+          try {
+            const r = await a.onClick(el, api.close);
+            if (r !== false) api.close();
+          } catch (e) {
+            toast(e.message, 'bad');
+          } finally {
+            btns.forEach(x => { x.disabled = false; });
+            b.textContent = old;
+          }
+        };
+        foot.appendChild(b);
+      });
+    },
+  };
+  wrap.querySelector('[data-close]').onclick = api.close;
+  api.setActions(opts.actions || []);
+  document.getElementById('modal-root').appendChild(wrap);
+  if (opts.onOpen) opts.onOpen(el, api);
+  return api;
+}
+
+function field(label, inner, hint) {
+  return '<label class="field"><span>' + esc(label) + (hint ? ' <span class="hint">' + esc(hint) + '</span>' : '') + '</span>' + inner + '</label>';
+}
+function inputHtml(id, value, attrs) {
+  return '<input id="' + id + '" value="' + esc(value === undefined || value === null ? '' : value) + '" ' + (attrs || '') + '>';
+}
+function selectHtml(id, options, value, attrs) {
+  return '<select id="' + id + '" ' + (attrs || '') + '>' + options.map(o => {
+    const v = Array.isArray(o) ? o[0] : o, l = Array.isArray(o) ? o[1] : o;
+    return '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(l) + '</option>';
+  }).join('') + '</select>';
+}
+/**
+ * Dropdown of known values plus "+ New…", which shows a box to type a new one (e.g. supplier, storage location).
+ * Call bindPicker(el, id) after it is on the page, and read it with pickerValue(el, id).
+ */
+function pickerHtml(id, values, current, newLabel, placeholder, emptyLabel) {
+  const list = (values || []).slice();
+  const has = v => list.some(x => String(x).toLowerCase() === String(v).toLowerCase());
+  if (current && !has(current)) list.unshift(current);
+  return '<select id="' + id + '">' +
+    '<option value="">' + esc(emptyLabel || 'Select…') + '</option>' +
+    list.map(v => '<option value="' + esc(v) + '"' + (current && String(v).toLowerCase() === String(current).toLowerCase() ? ' selected' : '') + '>' + esc(v) + '</option>').join('') +
+    '<option value="__new">' + esc(newLabel || '+ New…') + '</option></select>' +
+    '<input id="' + id + '-new" placeholder="' + esc(placeholder || 'Type it here') + '" style="display:none;margin-top:6px">';
+}
+function bindPicker(el, id) {
+  const s = el.querySelector('#' + id), n = el.querySelector('#' + id + '-new');
+  if (!s || !n) return;
+  s.onchange = () => { n.style.display = s.value === '__new' ? '' : 'none'; if (s.value === '__new') n.focus(); };
+  if (s.options.length <= 2 && !s.value) { s.value = '__new'; n.style.display = ''; }   // nothing saved yet: just type it
+}
+function pickerValue(el, id) {
+  const s = el.querySelector('#' + id);
+  if (!s) return '';
+  return s.value === '__new' ? val(el, id + '-new') : s.value;
+}
+function checkHtml(id, label, checked) {
+  return '<label class="check"><input type="checkbox" id="' + id + '"' + (checked ? ' checked' : '') + '><span>' + label + '</span></label>';
+}
+function val(el, id) {
+  const x = el.querySelector('#' + id);
+  if (!x) return '';
+  return x.type === 'checkbox' ? x.checked : x.value.trim();
+}
+
+function tableHtml(cols, rows, opts) {
+  opts = opts || {};
+  if (!rows.length) return '<div class="table-wrap"><div class="empty">' + esc(opts.empty || 'Nothing here yet.') + '</div></div>';
+  return '<div class="table-wrap"><table class="t"><thead><tr>' +
+    cols.map(c => '<th class="' + (c.r ? 'r' : '') + '">' + esc(c.label) + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    rows.map((r, i) => '<tr class="' + (opts.click ? 'click' : '') + '" data-i="' + i + '">' +
+      // data-label + .cv wrapper: on phones each row becomes a card with "Label  value" lines (Styles.html)
+      cols.map(c => '<td class="' + (c.r ? 'r ' : '') + (c.cls || '') + '" data-label="' + esc(c.label) + '"><div class="cv">' +
+        (c.html ? c.html(r) : esc(r[c.key])) + '</div></td>').join('') +
+      '</tr>').join('') +
+    '</tbody></table></div>';
+}
+function bindRows(container, rows, onRow) {
+  container.querySelectorAll('tr[data-i]').forEach(tr => tr.addEventListener('click', e => {
+    if (e.target.closest('button,a,input,select,textarea')) return;
+    onRow(rows[Number(tr.dataset.i)]);
+  }));
+}
+
+const STATUS_CLS = {
+  RECEIVED: 'info', STOCK_CHECKED: 'info', QUOTED: 'warn', CONFIRMED: 'info', PAYMENT_CLEARED: 'info',
+  STOCKED_OUT: 'maroon', SCHEDULED: 'maroon', DOCS_PREPARED: 'warn', DOCS_APPROVED: 'maroon',
+  CLIENT_NOTIFIED: 'maroon', RELEASED: 'warn', DELIVERED: 'ok', CANCELLED: 'bad',
+};
+function statusLabel(s) {
+  if (s === 'CANCELLED') return 'Cancelled';
+  const f = S.boot.flow.find(x => x.key === s);
+  return f ? f.label : s;
+}
+function statusBadge(s) { return '<span class="badge ' + (STATUS_CLS[s] || '') + '">' + esc(statusLabel(s)) + '</span>'; }
+function expiryBadge(status, days) {
+  if (status === 'EXPIRED') return '<span class="badge bad">Expired</span>';
+  if (status === 'NEAR_EXPIRY') return '<span class="badge warn">' + days + ' days left</span>';
+  if (status === 'NO_DATE') return '<span class="badge">No BB date</span>';
+  return '<span class="badge ok">OK</span>';
+}
+
+/* ---------------- product groups (Category, Subcategory, Storage, Tags) ---------------- */
+
+function splitTags(v) {
+  const seen = {};
+  return String(v || '').split(/[,;]/).map(s => s.trim()).filter(t => {
+    const k = t.toLowerCase();
+    if (!t || seen[k]) return false;
+    seen[k] = 1;
+    return true;
+  });
+}
+function uniqSorted(list) {
+  const seen = {};
+  return list.map(x => String(x || '').trim()).filter(x => {
+    const k = x.toLowerCase();
+    if (!x || seen[k]) return false;
+    seen[k] = 1;
+    return true;
+  }).sort((a, b) => a.localeCompare(b));
+}
+function sameText(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+/** Products with no item code yet are referenced by an internal NC-… ID; it is never shown as a code. */
+function isInternalKey(k) { return /^NC-/i.test(String(k || '').trim()); }
+/** Item code for display (HTML): the code, or a "No code" badge. */
+function skuText(k) { return isInternalKey(k) ? '<span class="badge warn">No code</span>' : esc(k); }
+/** Tags the server keeps automatically ("Missing code" while the SKU is blank, "No price" while the price is 0). */
+/** Tags to show next to a product: "Missing code" is dropped because the "No code" badge already says it. */
+function visibleTags(v) { return splitTags(v).filter(t => !/^missing code$/i.test(String(t).trim())).join(', '); }
+function isAutoTag(t) { return /^(missing code|no price)$/i.test(String(t || '').trim()); }
+function tagBadges(v) {
+  return splitTags(v).map(t => '<span class="badge ' + (isAutoTag(t) ? 'warn' : 'maroon') + '">' + esc(t) + '</span>').join(' ');
+}
+/** Category › Subcategory · Storage, for small grey lines under a product name. */
+function groupLine(p) {
+  return [p.Category ? esc(p.Category) + (p.Subcategory ? ' › ' + esc(p.Subcategory) : '') : '', p.Storage ? esc(p.Storage) : '']
+    .filter(Boolean).join(' · ');
+}
+/** Three filter dropdowns (filled later from the loaded rows by fillGroupFilters). */
+function groupFilterHtml(prefix) {
+  return selectHtml(prefix + '-cat', [['', 'All categories']], '') +
+    selectHtml(prefix + '-store', [['', 'All storage']], '') +
+    selectHtml(prefix + '-tag', [['', 'All tags']], '');
+}
+function fillGroupFilters(v, prefix, rows) {
+  const set = (id, vals, all) => {
+    const s = v.querySelector('#' + id);
+    if (!s) return;
+    const cur = s.value;
+    s.innerHTML = '<option value="">' + esc(all) + '</option>' + vals.map(x => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
+    s.value = vals.indexOf(cur) !== -1 ? cur : '';
+    s.style.display = vals.length ? '' : 'none';     // nothing to filter by yet: hide it
+  };
+  set(prefix + '-cat', uniqSorted(rows.map(r => r.Category)), 'All categories');
+  set(prefix + '-store', uniqSorted(rows.map(r => r.Storage)), 'All storage');
+  set(prefix + '-tag', uniqSorted([].concat.apply([], rows.map(r => splitTags(r.Tags)))), 'All tags');
+}
+function matchGroups(v, prefix, r) {
+  const c = val(v, prefix + '-cat'), s = val(v, prefix + '-store'), t = val(v, prefix + '-tag');
+  return (!c || sameText(r.Category, c)) && (!s || sameText(r.Storage, s)) &&
+    (!t || splitTags(r.Tags).some(x => sameText(x, t)));
+}
+/** <option>s for a product picker, grouped by Category (A–Z), products A–Z inside each group. */
+function productOptionsHtml(prods, label, attrs) {
+  const opt = p => '<option value="' + esc(p.SKU) + '"' + (attrs ? ' ' + attrs(p) : '') + '>' + label(p) + '</option>';
+  const byName = (a, b) => String(a.Name).localeCompare(String(b.Name));
+  const groups = {};
+  prods.forEach(p => { const c = String(p.Category || '').trim() || 'Uncategorised'; (groups[c] = groups[c] || []).push(p); });
+  const names = Object.keys(groups).sort((a, b) => a === 'Uncategorised' ? 1 : b === 'Uncategorised' ? -1 : a.localeCompare(b));
+  if (names.length < 2) return prods.slice().sort(byName).map(opt).join('');
+  return names.map(n => '<optgroup label="' + esc(n) + '">' + groups[n].sort(byName).map(opt).join('') + '</optgroup>').join('');
+}
+
+async function getMaster(kind, force) {
+  if (!force && S.cache[kind]) return S.cache[kind];
+  const map = { products: 'listProducts', clients: 'listClients', stock: 'stockSummary' };
+  S.cache[kind] = await call(map[kind]);
+  return S.cache[kind];
+}
+
+/* ---------------- shell ---------------- */
+
+/** Earliest standard delivery date for an order: order date + ORDER_LEAD_DAYS (Settings, default 3). 'YYYY-MM-DD'. */
+function earliestDelivery(o) {
+  const lead = S.boot.settings.leadDays === undefined ? 3 : Number(S.boot.settings.leadDays);
+  const base = String((o && o.OrderDate) || S.boot.today).slice(0, 10).split('-').map(Number);
+  const d = new Date(base[0], base[1] - 1, base[2] + lead);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function leadTimeNoteHtml(o) {
+  const lead = S.boot.settings.leadDays === undefined ? 3 : Number(S.boot.settings.leadDays);
+  if (!lead) return '';
+  return '<div class="alert info">Standard lead time: <b>' + lead + ' days</b>. Earliest delivery for this order: <b>' + niceDate(earliestDelivery(o)) + '</b>.</div>';
+}
+
+function topAction(label, onClick, cls) {
+  const b = document.createElement('button');
+  b.className = 'btn ' + (cls || 'primary');
+  const primary = cls === undefined || cls === 'primary';
+  b.innerHTML = (primary ? '<span>+</span>' : '') + '<span class="lbl">' + esc(label) + '</span>';
+  b.onclick = onClick;
+  document.getElementById('top-actions').appendChild(b);
+}
+
+function renderShell() {
+  const b = S.boot;
+  document.getElementById('brand').innerHTML =
+    (b.logo ? '<img src="' + b.logo + '" alt="' + esc(b.settings.company) + '">' : '<div class="wordmark">ALIMENTARI</div>') +
+    '<div class="sub">Inventory System</div>';
+  const chip = document.getElementById('user-chip');
+  chip.innerHTML = '<b>' + esc(b.user.name) + ' ▾</b><span>' +
+    (b.preview ? 'Viewing as ' + esc(b.roleLabel) : esc(b.roleLabel)) + '</span>';
+  chip.title = 'My account';
+  chip.onclick = accountMenu;
+  renderRoleView();
+  document.getElementById('side-foot').textContent = 'v' + b.version + ' · ' + (b.user.username || b.user.email);
+  // Allowed pages only; a group heading is shown only if at least one of its pages is.
+  const items = NAV.filter(n => n.group || canRoute(n.id));
+  const visible = items.filter((n, i) => !n.group || (items[i + 1] && !items[i + 1].group));
+  document.getElementById('nav').innerHTML = visible.map(n => n.group
+    ? '<div class="nav-group">' + esc(n.group) + '</div>'
+    : '<button class="nav-item" data-route="' + n.id + '"><span class="ico">' + n.ico + '</span>' + esc(n.label) +
+      (n.pin ? '<span class="small" style="margin-left:auto;opacity:.7" title="Needs Admin / OM / GM PIN">PIN</span>' : '') + '</button>').join('');
+  document.querySelectorAll('.nav-item').forEach(x => x.onclick = () => go(x.dataset.route));
+  document.getElementById('menu-btn').onclick = () => document.getElementById('app').classList.toggle('nav-open');
+  document.getElementById('scrim').onclick = () => document.getElementById('app').classList.remove('nav-open');
+}
+
+/* ---------- Role View (system developer only) ----------
+   Preview the app exactly as another role sees it: menus, buttons and My tasks follow that role.
+   The server blocks every change while previewing, so nothing can be saved by mistake. */
+
+function renderRoleView() {
+  const b = S.boot;
+  const bar = document.getElementById('topbar');
+  let rv = document.getElementById('role-view');
+  if (!b.isDeveloper) { if (rv) rv.remove(); }
+  else {
+    if (!rv) {
+      rv = document.createElement('label');
+      rv.id = 'role-view';
+      rv.className = 'role-view';
+      bar.insertBefore(rv, document.getElementById('user-chip'));
+    }
+    const mine = b.user.realRole;
+    rv.innerHTML = '<span>Role View</span>' + selectHtml('rv-select',
+      [['', 'My role (' + (b.roles[mine] || mine) + ')']].concat(Object.keys(b.roles).filter(k => k !== mine).map(k => [k, b.roles[k]])),
+      S.viewAs || '');
+    // debounced: arrowing through the list fires a change per step
+    rv.querySelector('select').onchange = debounce(e => switchRole(e.target.value), 400);
+  }
+  let banner = document.getElementById('preview-banner');
+  if (b.preview) {
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'preview-banner';
+      banner.className = 'preview-banner';
+      bar.insertAdjacentElement('afterend', banner);
+    }
+    banner.innerHTML = '<span><b>Role View:</b> you are seeing the app as <b>' + esc(b.roleLabel) + '</b>. ' +
+      'Menus, buttons and My tasks match this role. Read-only: nothing you click here is saved.</span>' +
+      '<button class="btn sm" id="rv-exit">Exit Role View</button>';
+    banner.querySelector('#rv-exit').onclick = () => switchRole('');
+  } else if (banner) {
+    banner.remove();
+  }
+}
+
+let RV_SEQ = 0;
+async function switchRole(role) {
+  const seq = ++RV_SEQ;   // only the latest choice may redraw the app
+  const prev = S.viewAs;
+  S.viewAs = role || null;
+  S.cache = {};
+  document.querySelectorAll('.modal-wrap').forEach(m => m.remove());
+  try {
+    const boot = await call('bootstrap');
+    if (seq !== RV_SEQ) return;
+    S.boot = boot;
+    renderShell();
+    await go(homeRoute());
+    toast(role ? 'Now viewing as ' + S.boot.roleLabel + ' (read-only).' : 'Back to your own role.', 'ok');
+  } catch (e) {
+    if (seq !== RV_SEQ) return;
+    S.viewAs = prev;
+    toast(e.message, 'bad');
+  }
+}
+
+async function go(route, params) {
+  const navToken = S.nav = (S.nav || 0) + 1; // a slower, older page load must not overwrite this one
+  if (!canRoute(route)) route = homeRoute();   // e.g., Sales clicking a link to a page they cannot open
+  S.route = route;
+  S.params = params || {};
+  S.refresh = null;
+  document.getElementById('app').classList.remove('nav-open');
+  document.querySelectorAll('.nav-item').forEach(x => x.classList.toggle('active', x.dataset.route === route));
+  const nav = NAV.find(n => n.id === route);
+  document.getElementById('page-title').textContent = nav ? nav.label : '';
+  document.getElementById('top-actions').innerHTML = '';
+  const v = document.getElementById('view');
+  v.innerHTML = loadingHtml();
+  try {
+    await VIEWS[route](v, S.params);
+  } catch (e) {
+    if (navToken === S.nav) v.innerHTML = '<div class="alert bad">' + esc(e.message) + '</div>';
+  }
+}
+
+async function init() {
+  // Fallback in case Index.html is an older copy without the progress-bar script
+  const splash = window.__splash || {
+    step() {},
+    finish() { document.getElementById('splash').hidden = true; },
+    fail(t) { const m = document.getElementById('splash-msg'); m.className = 'splash-msg err'; m.textContent = t; },
+  };
+  try {
+    // Back from the Alimentari Sign-in app with a one-time pass (?id=…)
+    const passEl = document.getElementById('id-pass');
+    const pass = passEl ? passEl.getAttribute('data-v') : '';
+    if (pass) {
+      try { google.script.history.replace(null, {}, ''); } catch (e) { /* keep going: the pass works once anyway */ }
+      splash.step(30, 'Signing in…');
+      try {
+        const r = await call('bridgeLogin', { id: pass });
+        setToken(r.token);
+        store(NO_GOOGLE_KEY, null);
+      } catch (e) { splash.finish(); showLogin(e.message); return; }
+    }
+    // No saved session: try Google directly (works only when Google shares the visitor's email with the app)
+    if (!TOKEN && !store(NO_GOOGLE_KEY)) {
+      splash.step(30, 'Checking sign-in…');
+      try { const g = await call('googleLogin'); if (g.token) setToken(g.token); } catch (e) { /* show the sign-in form */ }
+    }
+    if (!TOKEN) { splash.finish(); showLogin(); return; }
+    splash.step(45, 'Checking your access…');
+    await startApp(splash);
+  } catch (e) {
+    if (e.session) { setToken(''); splash.finish(); showLogin(e.message); return; }
+    splash.fail(e.message);
+  }
+}
+window.addEventListener('load', init);
+
+/** Loads the signed-in user and opens the app. */
+async function startApp(splash) {
+  S.viewAs = null;
+  S.cache = {};
+  S.boot = await call('bootstrap');
+  if (splash) splash.step(75, 'Welcome, ' + S.boot.user.name + '. Loading…');
+  renderShell();
+  await go(homeRoute());   // render behind the splash so the first screen appears complete
+  document.getElementById('login').hidden = true;
+  document.getElementById('app').hidden = false;
+  if (splash) splash.finish();
+}
+
+/* ---------------- sign-in (Google accounts only, see Auth.gs) ---------------- */
+
+function loginCard(title, inner) {
+  return '<div class="login-card"><div class="wordmark">ALIMENTARI</div>' +
+    '<h2>' + esc(title) + '</h2>' + inner + '</div>';
+}
+
+function showLogin(msg) {
+  setToken('');
+  S.boot = null;
+  S.viewAs = null;
+  document.querySelectorAll('.modal-wrap').forEach(m => m.remove());
+  document.getElementById('app').hidden = true;
+  document.getElementById('splash').hidden = true;
+  const box = document.getElementById('login');
+  box.hidden = false;
+  box.innerHTML = loginCard('Sign in',
+    (msg ? '<div class="alert ' + (/signed out/i.test(msg) ? 'ok' : 'warn') + '">' + esc(msg) + '</div>' : '') +
+    '<p class="small muted">Use the Google account your Admin added to Alimentari.</p>' +
+    '<div id="lg-google">' + loadingHtml() + '</div>' +
+    '<p class="foot">No access yet? Ask the Admin to add your Google email on Users &amp; Roles.</p>');
+  const slot = box.querySelector('#lg-google');
+  call('googleCheck').then(g => {
+    let html = '';
+    if (g.email) html += '<button class="btn primary" type="button" id="lg-direct" style="width:100%">Continue as ' + esc(g.email) + '</button>';
+    if (g.signInUrl) {
+      html += (g.email ? '<div class="or">or</div>' : '') +
+        '<a class="btn ' + (g.email ? '' : 'primary') + '" style="width:100%;text-align:center" target="_top" href="' + esc(g.signInUrl) + '">' +
+        (g.email ? 'Use another Google account' : 'Sign in with Google') + '</a>';
+    }
+    if (!html) html = '<div class="alert warn">Google sign-in is not set up yet. The Admin needs to finish the Sign-in app setup (SETUP_GUIDE.md).</div>';
+    slot.innerHTML = html;
+    const direct = slot.querySelector('#lg-direct');
+    if (direct) direct.onclick = async () => {
+      direct.disabled = true; direct.textContent = 'Signing in…';
+      try {
+        const r = await call('googleLogin');
+        if (!r.token) throw new Error('Google did not confirm your account. Use Sign in with Google.');
+        setToken(r.token);
+        store(NO_GOOGLE_KEY, null);
+        await startApp();
+      } catch (err) { toast(err.message, 'bad'); direct.disabled = false; direct.textContent = 'Continue as ' + g.email; }
+    };
+  }).catch(err => { slot.innerHTML = '<div class="alert bad">' + esc(err.message) + '</div>'; });
+}
+
+/* ---------------- PIN (Admin / OM / GM) ----------------
+   The server answers PIN_REQUIRED / PIN_SETUP when a step needs the PIN; call() then shows this prompt
+   and retries the same request once the PIN is entered. */
+
+let PIN_WAIT = null;
+function pinPrompt(setup) {
+  if (PIN_WAIT) return PIN_WAIT;
+  PIN_WAIT = new Promise((resolve, reject) => {
+    let done = false;
+    const finish = ok => { if (done) return; done = true; PIN_WAIT = null; ok ? resolve() : reject(new Error('PIN needed to continue.')); };
+    const pinInput = (id, label) => field(label, inputHtml(id, '', 'type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" style="letter-spacing:6px;font-size:18px"'));
+    const m = openModal({
+      title: setup ? 'Create your PIN' : 'Enter your PIN',
+      body: (setup
+        ? '<p>This step is locked for Admin, Operations Manager and General Manager. Create your personal PIN (4 to 6 digits). ' +
+          'Keep it to yourself: it is asked again after ' + esc(String(S.boot ? S.boot.pinMinutes || 15 : 15)) + ' minutes.</p>' +
+          pinInput('pin-new', 'New PIN') + pinInput('pin-rep', 'Repeat PIN')
+        : '<p>This step is locked. Enter your personal PIN to continue.</p>' + pinInput('pin-in', 'PIN')),
+      actions: [
+        { label: 'Cancel', onClick: () => { finish(false); } },
+        { label: setup ? 'Save PIN' : 'Unlock', cls: 'primary', onClick: async el => {
+          if (setup) {
+            const a = el.querySelector('#pin-new').value, b = el.querySelector('#pin-rep').value;
+            if (a !== b) throw new Error('The PINs do not match.');
+            await call('setPin', { pin: a });
+            toast('PIN saved.', 'ok');
+          } else {
+            await call('unlockPin', { pin: el.querySelector('#pin-in').value });
+          }
+          if (S.boot) { S.boot.user.hasPin = true; S.boot.user.pinUnlocked = true; }
+          finish(true);
+        } },
+      ],
+    });
+    m.el.parentNode.querySelector('[data-close]').onclick = () => { m.close(); finish(false); };
+    m.el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); m.el.querySelector('.modal-foot .btn.primary').click(); } });
+    setTimeout(() => { const f = m.el.querySelector('input'); if (f) f.focus(); }, 50);
+  });
+  return PIN_WAIT;
+}
+
+/** Change PIN from My account (needs the current PIN). */
+function changePinForm() {
+  const pinInput = (id, label) => field(label, inputHtml(id, '', 'type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off"'));
+  openModal({
+    title: 'Change PIN',
+    body: pinInput('cp-cur', 'Current PIN') + pinInput('cp-new', 'New PIN (4 to 6 digits)') + pinInput('cp-rep', 'Repeat new PIN'),
+    actions: [{ label: 'Cancel' }, { label: 'Change PIN', cls: 'primary', onClick: async el => {
+      const a = el.querySelector('#cp-new').value;
+      if (a !== el.querySelector('#cp-rep').value) throw new Error('The new PINs do not match.');
+      await call('setPin', { current: el.querySelector('#cp-cur').value, pin: a });
+      S.boot.user.pinUnlocked = true;
+      toast('PIN changed.', 'ok');
+    } }],
+  });
+}
+
+function accountMenu() {
+  const b = S.boot;
+  const u = b.user;
+  const actions = [{ label: 'Close' }];
+  if (u.pinRole && !b.preview) {
+    if (u.hasPin) actions.push({ label: 'Change PIN', onClick: () => { setTimeout(changePinForm, 0); } });
+    else actions.push({ label: 'Create PIN', onClick: () => { setTimeout(() => pinPrompt(true).catch(() => {}), 0); } });
+    if (u.pinUnlocked) actions.push({ label: 'Lock PIN now', onClick: async () => { await call('lockPin'); u.pinUnlocked = false; toast('PIN locked.', 'ok'); } });
+  }
+  actions.push({ label: 'Sign out', cls: 'danger', onClick: () => { signOut(); } });
+  openModal({
+    title: 'My account',
+    body: '<div class="kv">' +
+      '<div><span>Name</span><b>' + esc(u.name) + '</b></div>' +
+      '<div><span>Google account</span><b class="small">' + esc(u.email) + '</b></div>' +
+      '<div><span>Role</span><b>' + esc(b.realRoleLabel) + '</b></div>' +
+      (u.pinRole ? '<div><span>PIN</span><b>' + (!u.hasPin ? 'Not created yet' : (u.pinUnlocked ? 'Entered (unlocked)' : 'Locked')) + '</b></div>' : '') +
+      '</div>',
+    actions: actions,
+  });
+}
+
+async function signOut() {
+  try { await call('logout'); } catch (e) { /* already signed out */ }
+  store(NO_GOOGLE_KEY, '1');
+  showLogin('You have signed out.');
+}
+
+/* =====================================================================
+   DASHBOARD
+   ===================================================================== */
+
+VIEWS.dashboard = async function (v) {
+  const nav = S.nav;
+  const d = await call('dashboard');
+  if (nav !== S.nav) return; // user already moved to another page
+  const k = d.kpis, ch = d.charts || {};
+
+  const kpi = (ico, tone, value, label, sub, subCls, route) => (route = route && canRoute(route) ? route : '',
+    '<div class="dkpi' + (route ? ' click' : '') + '" data-go="' + route + '">' +
+      '<div class="ic ' + tone + '">' + ico + '</div>' +
+      '<div><div class="v">' + value + '</div><div class="l">' + esc(label) + '</div>' +
+      (sub ? '<div class="s ' + (subCls || '') + '">' + sub + '</div>' : '') + '</div></div>');
+
+  const late = d.lateDeliveries || [];
+  v.innerHTML =
+    (late.length ? '<div class="late-banner" data-go-late><b>⚠ ' + late.length + ' late deliver' + (late.length === 1 ? 'y' : 'ies') + '</b>' +
+      '<span>' + late.slice(0, 3).map(l => esc(l.ClientName) + ' (' + l.DaysLate + ' day' + (l.DaysLate === 1 ? '' : 's') + ' late)').join(' · ') +
+      (late.length > 3 ? ' · +' + (late.length - 3) + ' more' : '') + '</span><i>View ›</i></div>' : '') +
+    '<div class="dkpis">' +
+      kpi('▤', 'maroon', k.openOrders, 'Open orders', d.tasks.length + ' waiting on your role', d.tasks.length ? 'warn' : '', 'orders') +
+      kpi('➜', 'gold', k.deliveriesToday, 'Deliveries today', k.deliveriesToday ? d.pendingToday + ' not yet delivered' : 'None scheduled', '', 'dispatch') +
+      kpi('▦', 'green', qty(k.unitsAvailable), 'Units available', k.activeSkus + ' active SKUs' + (k.pendingReceiving ? ' · <b>' + k.pendingReceiving + ' incoming to check</b>' : ''), k.pendingReceiving ? 'warn' : '', 'inventory') +
+      kpi('₱', 'slate', k.receivables >= 1e6 ? '₱' + (k.receivables / 1e6).toFixed(2) + 'M' : money(k.receivables), 'Receivables (terms)', d.overdue ? money(d.overdue) + ' overdue' : 'Nothing overdue', d.overdue ? 'bad' : 'ok', '') +
+    '</div>' +
+    '<div class="dgrid">' +
+      '<div class="card c8"><h2>Order pipeline <span class="muted">where open orders are waiting</span></h2>' + pipelineHtml(d) + '</div>' +
+      '<div class="card c4"><h2>Stock health <span class="muted">active SKUs</span></h2><div class="donut-wrap"><div id="c-health"></div><div class="dlegend col" id="c-health-lg"></div></div></div>' +
+      '<div class="card c7"><h2>Stock movements <span class="muted">units, last 6 months</span></h2><div class="chart" id="c-moves"></div>' +
+        '<div class="dlegend"><span><i style="background:' + DC.green + '"></i>Stock in</span><span><i style="background:' + DC.maroon + '"></i>Delivered</span><span><i style="background:' + DC.maroonL + '"></i>Kitchen Pull-out</span><span><i style="background:' + DC.gold + '"></i>Damaged / expired</span></div></div>' +
+      '<div class="card c5"><h2>Receivables aging <span class="muted">days past due</span></h2><div class="chart" id="c-aging"></div></div>' +
+      '<div class="card c6"><h2>Expiry outlook <span class="muted">lots on hand by BB month</span></h2><div class="chart" id="c-exp"></div>' +
+        '<div class="row"><div class="dlegend" style="flex:1"><span><i style="background:' + DC.expired + '"></i>Expired, still on hand</span><span><i style="background:' + DC.coral + '"></i>Within ' + (ch.nearMonths || 3) + ' months</span><span><i style="background:' + DC.sand + '"></i>Later</span></div>' +
+        (d.expired.length && can('stock.damage') ? '<button class="btn primary sm" id="d-setaside">Set aside all expired</button>' : '') + '</div></div>' +
+      '<div class="card c6"><h2>Low stock <span class="muted">available vs reorder level</span></h2><div class="chart" id="c-low"></div>' +
+        '<div class="dlegend"><span><i style="background:' + DC.maroonL + '"></i>Available</span><span><i class="tick"></i>Reorder level</span></div></div>' +
+      '<div class="card c6"><h2>My tasks <span class="muted">' + d.tasks.length + ' waiting on your role</span></h2><div id="d-tasks"></div></div>' +
+      '<div class="card c6"><h2>Deliveries today</h2><div id="d-today"></div></div>' +
+      '<div class="card c12"><h2>Warehouse queue <span class="muted">stocked out, to prepare</span></h2><div id="d-wq"></div></div>' +
+    '</div>';
+
+  v.querySelectorAll('[data-go]').forEach(x => { if (x.dataset.go) x.onclick = () => go(x.dataset.go); });
+  if (canRoute('orders')) v.querySelectorAll('.pl-step').forEach(x => x.onclick = () => go('orders', { status: x.dataset.status }));
+  const sa = v.querySelector('#d-setaside');
+  if (sa) sa.onclick = () => confirmSetAsideExpired(() => go('dashboard'));
+
+  const toInv = filter => canRoute('inventory') ? () => go('inventory', { filter: filter }) : null;
+  const H = ch.health || {};
+  const healthRows = [
+    ['Healthy', H.healthy || 0, DC.green, null],
+    ['Low stock', H.low || 0, DC.gold, toInv('LOW')],
+    ['Near expiry', H.nearExpiry || 0, DC.coral, toInv('NEAR_EXPIRY')],
+    ['Expired, on hand', H.expired || 0, DC.expired, toInv('EXPIRED')],
+    ['No stock', H.noStock || 0, DC.slate, null],
+  ];
+
+  const draw = () => {
+    if (!document.body.contains(v.querySelector('#c-health'))) return false;   // user left the dashboard
+    // Stock health
+    dDonut(v.querySelector('#c-health'), healthRows.map(r => ({ label: r[0], value: r[1], color: r[2], onClick: r[3] })), 'active SKUs');
+    v.querySelector('#c-health-lg').innerHTML = healthRows.map(r => '<span><i style="background:' + r[2] + '"></i>' + r[0] + '<b>' + r[1] + '</b></span>').join('');
+    // Movements
+    const mv = ch.movements || [];
+    dColumns(v.querySelector('#c-moves'), mv.map(m => m.label), [
+      { name: 'Stock in', color: DC.green, values: mv.map(m => m.in) },
+      { name: 'Delivered', color: DC.maroon, values: mv.map(m => m.out) },
+      { name: 'Kitchen Pull-out', color: DC.maroonL, values: mv.map(m => m.kitchen || 0) },
+      { name: 'Damaged / expired', color: DC.gold, values: mv.map(m => m.loss) },
+    ], { height: 230, fmt: x => dShort(x), tipFmt: x => qty(x) + ' units', empty: 'No stock movements in the last 6 months.',
+      onClick: canRoute('movements') ? () => go('movements') : null });
+    // Aging
+    const ag = ch.aging || [];
+    dColumns(v.querySelector('#c-aging'), ag.map(a => a.label), [
+      { name: 'Balance', colors: [DC.green, DC.gold, DC.coral, DC.maroonL, DC.maroon], values: ag.map(a => a.amount) },
+    ], { height: 230, fmt: x => dShort(x, '₱'), tipFmt: money, labels: true, empty: 'No unpaid balances on terms.' });
+    // Expiry
+    const ex = ch.expiry || [];
+    dColumns(v.querySelector('#c-exp'), ex.map(e => e.label), [
+      { name: 'Lots', colors: ex.map(e => e.key === 'EXPIRED' ? DC.expired : e.near ? DC.coral : DC.sand), values: ex.map(e => e.lots),
+        tips: ex.map(e => '<b>' + esc(e.key === 'EXPIRED' ? 'Expired, still on hand' : 'BB in ' + e.label) + '</b><br>' + e.lots + ' lot(s) · ' + qty(e.units) + ' units') },
+    ], { height: 200, fmt: x => dShort(x), labels: true, empty: 'Nothing expired or expiring in the next 6 months.',
+      onClickIdx: canRoute('inventory') ? i => go('inventory', { filter: ex[i].key === 'EXPIRED' ? 'EXPIRED' : 'NEAR_EXPIRY', tab: 'lots' }) : null });
+    // Low stock
+    dBullets(v.querySelector('#c-low'), d.low.slice(0, 8).map(r => ({
+      label: r.Name, value: r.Available, target: r.ReorderLevel, unit: r.Unit,
+      onClick: canRoute('inventory') ? () => go('inventory', { sku: r.SKU }) : null,
+    })), { empty: 'All products are above reorder level.' });
+    return true;
+  };
+  draw();
+  window.onresize = () => { clearTimeout(S.dashResize); S.dashResize = setTimeout(() => { if (!draw()) window.onresize = null; }, 150); };
+
+  const tasks = v.querySelector('#d-tasks');
+  tasks.innerHTML = tableHtml([
+    { label: 'Task', html: r => (r.late ? '<span class="badge bad">Late</span> ' : '') + '<b' + (r.late ? ' style="color:var(--bad)"' : '') + '>' + esc(r.title) + '</b>' },
+    { label: 'For', html: r => esc(r.subtitle) + (r.id ? '<div class="small muted mono">' + esc(r.id) + '</div>' : '') },
+    { label: 'Date', html: r => niceDate(r.date), cls: 'nowrap' },
+  ], d.tasks, { click: true, empty: 'Nothing waiting on you. Nice!' });
+  const lb = v.querySelector('[data-go-late]');
+  if (lb) lb.onclick = () => go('dispatchHistory', { tab: 'pending' });
+  bindRows(tasks, d.tasks, r => {
+    if (r.kind === 'order') openOrder(r.id);
+    else if (r.kind === 'receiving') openReceiving(r.id);
+    else if (r.kind === 'count') openCount(r.id);
+    else if (r.kind === 'expired') go('inventory', { filter: 'EXPIRED', tab: 'lots' });
+    else if (r.kind === 'barcode') go('products', { bc: 'none' });
+    else if (r.kind === 'noproof') go('dispatchHistory', { tab: 'noproof' });
+  });
+
+  const today = v.querySelector('#d-today');
+  today.innerHTML = tableHtml([
+    { label: 'Order', html: r => '<span class="mono">' + esc(r.OrderID) + '</span>' },
+    { label: 'Client', key: 'ClientName' },
+    { label: 'Slot / dispatcher', html: r => esc([r.DeliverySlot, r.DispatcherName].filter(Boolean).join(' · ')) },
+    { label: 'Status', html: r => '<span class="badge">' + esc(r.StatusLabel) + '</span>' },
+  ], d.todays, { click: true, empty: 'No deliveries scheduled today.' });
+  bindRows(today, d.todays, r => openOrder(r.OrderID));
+
+  const wq = v.querySelector('#d-wq');
+  wq.innerHTML = tableHtml([
+    { label: 'Order', html: r => '<span class="mono">' + esc(r.OrderID) + '</span>' },
+    { label: 'Client', key: 'ClientName' },
+    { label: 'Step', html: r => '<span class="badge">' + esc(r.StatusLabel) + '</span>' },
+    { label: 'Delivery', html: r => niceDate(r.DeliveryDate), cls: 'nowrap' },
+    { label: 'Order form', html: r => r.OrderFormUrl ? '<a href="' + esc(r.OrderFormUrl) + '" target="_blank">Open PDF</a>' : '—' },
+  ], d.warehouseQueue, { click: true, empty: 'No orders waiting for the warehouse.' });
+  bindRows(wq, d.warehouseQueue, r => openOrder(r.OrderID));
+};
+
+/* ---------- order pipeline (stages > steps) ---------- */
+
+/*
+ * Pipeline colours: the company maroon, dark -> light along the flow (maroon-dark, maroon, brick, sand).
+ * Stages differ by lightness, which stays readable for every type of colour blindness.
+ * "Expired" on the dashboard uses charcoal (DC.expired), so it is never confused with the brand maroon.
+ */
+const PIPE_STAGES = [
+  { name: 'Sales', hint: 'stock check, quotation, approval', color: '#5A1010', keys: ['RECEIVED', 'STOCK_CHECKED', 'QUOTED', 'CONFIRMED'] },
+  { name: 'Payment', hint: 'paid or credit cleared', color: '#8E1F1F', keys: ['PAYMENT_CLEARED'] },
+  { name: 'Warehouse', hint: 'stock out & schedule', color: '#B85C52', keys: ['STOCKED_OUT', 'SCHEDULED'] },
+  { name: 'Docs & release', hint: 'DR / SI, notify, dispatch', color: '#E3C7A6', ink: '#6B1414', keys: ['DOCS_PREPARED', 'DOCS_APPROVED', 'CLIENT_NOTIFIED', 'RELEASED'] },
+];
+
+/** Short step names for the pipeline card (full name shows on hover). */
+const PIPE_SHORT = {
+  RECEIVED: 'Received', STOCK_CHECKED: 'Stock checked', QUOTED: 'Quoted', CONFIRMED: 'Confirmed',
+  PAYMENT_CLEARED: 'Paid / credit OK', STOCKED_OUT: 'Stocked out', SCHEDULED: 'Scheduled',
+  DOCS_PREPARED: 'DR & SI prepared', DOCS_APPROVED: 'DR & SI approved', CLIENT_NOTIFIED: 'Client notified', RELEASED: 'Released',
+};
+
+function pipelineHtml(d) {
+  const label = {};
+  S.boot.flow.forEach(f => { label[f.key] = f.label; });
+  const n = k => d.byStatus[k] || 0;
+  const old = d.oldestByStatus || {};
+  const stages = PIPE_STAGES.map(s => Object.assign({}, s, { total: s.keys.reduce((a, k) => a + n(k), 0) }));
+  const total = stages.reduce((a, s) => a + s.total, 0);
+  const maxStep = Math.max.apply(null, S.boot.flow.map(f => n(f.key)).concat([1]));
+  const ageTag = days => days === undefined ? '' :
+    '<span class="pl-age ' + (days >= 7 ? 'bad' : days >= 3 ? 'warn' : '') + '" title="Oldest order has waited ' + days + ' day(s) at this step">' +
+    (days === 0 ? 'today' : days + 'd') + '</span>';
+
+  return '<div class="pl">' +
+    '<div class="pl-head">' +
+      '<div class="pl-total"><b>' + total + '</b><span>open order' + (total === 1 ? '' : 's') + '</span></div>' +
+      '<div class="pl-split">' +
+        '<div class="pl-bar">' + (total ? stages.filter(s => s.total).map(s =>
+          '<i style="flex:' + s.total + ';background:' + s.color + '" title="' + esc(s.name) + ': ' + s.total + '"></i>').join('') : '<i class="none"></i>') + '</div>' +
+        '<div class="pl-keys">' + stages.map(s => '<span><i style="background:' + s.color + '"></i>' + esc(s.name) + ' <b>' + s.total + '</b></span>').join('') + '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="pl-stages">' + stages.map((s, si) =>
+      '<div class="pl-stage" style="--c:' + s.color + ';--ci:' + (s.ink || s.color) + ';--cn:' + (s.ink ? s.ink : '#fff') + '">' +
+        '<div class="pl-stage-h"><span class="pl-num">' + (si + 1) + '</span><div><b>' + esc(s.name) + '</b><small>' + esc(s.hint) + '</small></div><em>' + s.total + '</em></div>' +
+        s.keys.map(k =>
+          '<button class="pl-step' + (n(k) ? '' : ' zero') + '" data-status="' + k + '">' +
+            '<span class="pl-l" title="' + esc(label[k] || k) + '">' + esc(PIPE_SHORT[k] || label[k] || k) + '</span>' +
+            '<span class="pl-track"><i style="width:' + (n(k) ? Math.max(8, n(k) / maxStep * 100) : 0) + '%"></i></span>' +
+            '<span class="pl-n">' + n(k) + '</span>' + (n(k) ? ageTag(old[k]) : '<span class="pl-age none"></span>') +
+          '</button>').join('') +
+      '</div>').join('') +
+    '</div>' +
+    '<div class="pl-foot small muted">Bars show orders waiting after each step · tag = oldest wait (<span class="pl-age warn">3d+</span> <span class="pl-age bad">7d+</span>)</div>' +
+  '</div>';
+}
+
+/* ---------- dashboard charts (plain SVG, no libraries) ---------- */
+
+const DC = { expired: '#2B2420', maroon: '#8E1F1F', maroonL: '#B5463C', coral: '#E07A5F', gold: '#D9A441', green: '#2F7D4F', slate: '#6B7A88', sand: '#E9D3B4', line: '#EFE7D6', track: '#FAF5EC' };
+const SVGNS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs, parent, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  Object.keys(attrs || {}).forEach(k => e.setAttribute(k, attrs[k]));
+  if (text !== undefined && text !== null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function dTip(e, html, onClick) {
+  let tip = document.getElementById('d-tip');
+  if (!tip) { tip = document.createElement('div'); tip.id = 'd-tip'; document.body.appendChild(tip); }
+  e.addEventListener('mousemove', ev => { tip.innerHTML = html; tip.style.opacity = 1; tip.style.left = (ev.clientX + 12) + 'px'; tip.style.top = (ev.clientY + 12) + 'px'; });
+  e.addEventListener('mouseleave', () => { tip.style.opacity = 0; });
+  if (onClick) { e.style.cursor = 'pointer'; e.addEventListener('click', () => { tip.style.opacity = 0; onClick(); }); }
+}
+
+function dShort(n, pre) {
+  n = Number(n) || 0; pre = pre || '';
+  const a = Math.abs(n);
+  if (a >= 1e6) return pre + (n / 1e6).toFixed(a >= 1e7 ? 0 : 1).replace(/\.0$/, '') + 'M';
+  if (a >= 1e3) return pre + (n / 1e3).toFixed(a >= 1e4 ? 0 : 1).replace(/\.0$/, '') + 'K';
+  return pre + (Math.round(n * 10) / 10);
+}
+
+/** A "nice" axis maximum (1, 2, 2.5, 5 × 10^n). */
+function dNiceMax(v) {
+  if (v <= 0) return 4;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  const f = v / p;
+  return Math.max(4, (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p);
+}
+
+function dEmpty(box, msg, h) { box.innerHTML = '<div class="chart-empty" style="height:' + (h || 160) + 'px">' + esc(msg) + '</div>'; }
+
+/** Horizontal bars, one row per item: [{label, value, color, tip, onClick}] */
+function dHBars(box, rows, o) {
+  o = o || {};
+  const W = box.clientWidth || 600, L = Math.min(o.labelW || 140, W * 0.42), R = 34, rh = o.rowH || 26, H = rows.length * rh;
+  const max = Math.max.apply(null, rows.map(r => r.value).concat([1]));
+  box.innerHTML = '';
+  const s = svgEl('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H }, box);
+  rows.forEach((r, i) => {
+    const y = i * rh + 4, bh = rh - 8, bw = (W - L - R) * r.value / max;
+    svgEl('text', { x: L - 10, y: y + bh / 2 + 4, 'text-anchor': 'end', class: 'ax-l' }, s, r.label);
+    const g = svgEl('g', {}, s);
+    svgEl('rect', { x: L, y: y, width: W - L - R, height: bh, rx: 4, fill: DC.track }, g);
+    if (r.value) svgEl('rect', { x: L, y: y, width: Math.max(bw, 3), height: bh, rx: 4, fill: r.color || DC.maroon }, g);
+    svgEl('text', { x: L + bw + 6, y: y + bh / 2 + 4, class: 'ax-v' }, s, r.value);
+    dTip(g, r.tip || ('<b>' + esc(r.label) + '</b><br>' + r.value), r.onClick);
+  });
+}
+
+/** Donut: [{label, value, color, onClick}] */
+function dDonut(box, rows, centerLabel) {
+  const size = 170, cx = size / 2, cy = size / 2, r = 74, ri = 50;
+  const total = rows.reduce((a, b) => a + b.value, 0);
+  box.innerHTML = '';
+  const s = svgEl('svg', { width: size, height: size, viewBox: '0 0 ' + size + ' ' + size }, box);
+  if (!total) svgEl('circle', { cx: cx, cy: cy, r: (r + ri) / 2, fill: 'none', stroke: DC.line, 'stroke-width': r - ri }, s);
+  let a0 = -Math.PI / 2;
+  rows.filter(x => x.value > 0).forEach(x => {
+    const frac = x.value / total;
+    let a1 = a0 + frac * Math.PI * 2;
+    if (frac >= 0.9999) a1 -= 0.0001;   // a full circle can't be drawn as one arc
+    const big = a1 - a0 > Math.PI ? 1 : 0;
+    const p = (rad, a) => [cx + rad * Math.cos(a), cy + rad * Math.sin(a)];
+    const A = p(r, a0), B = p(r, a1), C = p(ri, a1), D = p(ri, a0);
+    const seg = svgEl('path', { d: 'M' + A + 'A' + r + ',' + r + ' 0 ' + big + ' 1 ' + B + 'L' + C + 'A' + ri + ',' + ri + ' 0 ' + big + ' 0 ' + D + 'Z', fill: x.color, stroke: '#fff', 'stroke-width': 2 }, s);
+    dTip(seg, '<b>' + esc(x.label) + '</b><br>' + x.value + ' SKU(s) · ' + Math.round(frac * 100) + '%', x.onClick);
+    a0 = a1;
+  });
+  svgEl('text', { x: cx, y: cy + 4, 'text-anchor': 'middle', class: 'donut-n' }, s, total);
+  svgEl('text', { x: cx, y: cy + 22, 'text-anchor': 'middle', class: 'ax-l' }, s, centerLabel || '');
+}
+
+/**
+ * Vertical (grouped) columns.
+ * series: [{name, color | colors[], values[], tips[]}]; o: {height, fmt, tipFmt, labels, empty, onClick, onClickIdx}
+ */
+function dColumns(box, cats, series, o) {
+  o = o || {};
+  const all = [].concat.apply([], series.map(x => x.values));
+  if (!all.some(x => x)) return dEmpty(box, o.empty || 'No data yet.', o.height);
+  const W = box.clientWidth || 500, H = o.height || 220, pad = { l: 46, r: 8, t: o.labels ? 20 : 10, b: 24 };
+  const max = dNiceMax(Math.max.apply(null, all)), ih = H - pad.t - pad.b, fmt = o.fmt || (x => x);
+  box.innerHTML = '';
+  const s = svgEl('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H }, box);
+  for (let i = 0; i <= 4; i++) {
+    const y = H - pad.b - ih * i / 4;
+    svgEl('line', { x1: pad.l, x2: W - pad.r, y1: y, y2: y, stroke: DC.line }, s);
+    svgEl('text', { x: pad.l - 8, y: y + 4, 'text-anchor': 'end', class: 'ax-t' }, s, fmt(max * i / 4));
+  }
+  const gw = (W - pad.l - pad.r) / cats.length, n = series.length;
+  const bw = Math.max(6, Math.min(n > 1 ? 16 : 40, (gw * 0.7) / n));
+  cats.forEach((c, i) => {
+    const gx = pad.l + i * gw + gw / 2;
+    svgEl('text', { x: gx, y: H - 6, 'text-anchor': 'middle', class: 'ax-t' }, s, c);
+    series.forEach((se, j) => {
+      const val = se.values[i] || 0, h = ih * val / max, x = gx + (j - n / 2) * (bw + 3) + 1.5;
+      const g = svgEl('g', {}, s);
+      svgEl('rect', { x: x - 1, y: pad.t, width: bw + 2, height: ih, fill: 'transparent' }, g);   // bigger hover target
+      if (val) svgEl('rect', { x: x, y: H - pad.b - h, width: bw, height: Math.max(h, 2), rx: 3, fill: se.colors ? se.colors[i] : se.color }, g);
+      if (o.labels && val) svgEl('text', { x: x + bw / 2, y: H - pad.b - h - 5, 'text-anchor': 'middle', class: 'ax-v' }, s, fmt(val));
+      const tip = se.tips ? se.tips[i] : '<b>' + esc(c) + (n > 1 ? ' · ' + esc(se.name) : '') + '</b><br>' + (o.tipFmt ? o.tipFmt(val) : val);
+      dTip(g, tip, o.onClickIdx ? () => o.onClickIdx(i) : o.onClick);
+    });
+  });
+}
+
+/** Bullet bars: value vs target (reorder level). [{label, value, target, unit, onClick}] */
+function dBullets(box, rows, o) {
+  o = o || {};
+  if (!rows.length) return dEmpty(box, o.empty || 'No data yet.', 120);
+  const W = box.clientWidth || 500, L = Math.min(150, W * 0.38), R = 70, rh = 28, H = rows.length * rh;
+  const max = Math.max.apply(null, rows.map(r => Math.max(r.value, r.target)).concat([1])) * 1.08;
+  box.innerHTML = '';
+  const s = svgEl('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H }, box);
+  const sc = (W - L - R) / max;
+  rows.forEach((r, i) => {
+    const y = i * rh + 6, bh = rh - 12;
+    const name = String(r.label || '');
+    svgEl('text', { x: L - 10, y: y + bh / 2 + 4, 'text-anchor': 'end', class: 'ax-l' }, s, name.length > 22 ? name.slice(0, 21) + '…' : name);
+    const g = svgEl('g', {}, s);
+    svgEl('rect', { x: L, y: y, width: W - L - R, height: bh, rx: 4, fill: DC.track }, g);
+    if (r.value > 0) svgEl('rect', { x: L, y: y, width: Math.max(r.value * sc, 3), height: bh, rx: 4, fill: r.value / (r.target || 1) < 0.35 ? DC.maroon : DC.maroonL }, g);
+    svgEl('line', { x1: L + r.target * sc, x2: L + r.target * sc, y1: y - 3, y2: y + bh + 3, stroke: '#9C918A', 'stroke-width': 2 }, g);
+    svgEl('text', { x: W - R + 8, y: y + bh / 2 + 4, class: 'ax-v' }, s, qty(r.value) + ' / ' + qty(r.target));
+    dTip(g, '<b>' + esc(name) + '</b><br>Available: ' + qty(r.value) + ' ' + esc(r.unit || '') + '<br>Reorder at: ' + qty(r.target), r.onClick);
+  });
+}
+
+/* =====================================================================
+   ORDERS
+   ===================================================================== */
+
+VIEWS.orders = async function (v, params) {
+  if (can('order.create')) topAction('New order', () => newOrderForm());
+  const opts = [['OPEN', 'Open orders'], ['', 'All orders']]
+    .concat(S.boot.flow.map(f => [f.key, f.label]))
+    .concat([['CANCELLED', 'Cancelled']]);
+  v.innerHTML = '<div class="toolbar">' + selectHtml('f-status', opts, params.status || 'OPEN') +
+    '<input type="search" id="f-q" placeholder="Search order, client, PO, DR, SI…" style="flex:1;max-width:360px">' +
+    '</div><div id="o-list"></div>';
+  const list = v.querySelector('#o-list');
+  const load = async () => {
+    list.innerHTML = loadingHtml();
+    const rows = await call('listOrders', { status: val(v, 'f-status'), search: val(v, 'f-q') });
+    list.innerHTML = tableHtml([
+      { label: 'Order', html: r => '<b class="mono">' + esc(r.OrderID) + '</b><div class="small muted">' + niceDate(r.OrderDate) + '</div>' },
+      { label: 'Client', html: r => esc(r.ClientName) + (r.ClientPO ? '<div class="small muted">PO ' + esc(r.ClientPO) + '</div>' : '') },
+      { label: 'Total', html: r => money(r.Total), r: true, cls: 'nowrap' },
+      { label: 'Status', html: r => statusBadge(r.Status) },
+      { label: 'Next step', html: r => { const n = S.boot.nextAction[r.Status]; return n ? esc(n.label) : '—'; } },
+      { label: 'Payment', html: r => r.PaymentStatus ? '<span class="badge ' + (r.PaymentStatus === 'Paid' ? 'ok' : 'warn') + '">' + esc(r.PaymentStatus) + '</span>' : '—' },
+      { label: 'Delivery', html: r => niceDate(r.DeliveryDate), cls: 'nowrap' },
+    ], rows, { click: true, empty: 'No orders found.' });
+    bindRows(list, rows, r => openOrder(r.OrderID));
+  };
+  v.querySelector('#f-status').onchange = load;
+  v.querySelector('#f-q').oninput = debounce(load, 400);
+  S.refresh = load;
+  await load();
+};
+
+async function newOrderForm() {
+  const m = openModal({ title: 'New order — Receiving of Orders', wide: true, body: loadingHtml() });
+  let clients, products, stock;
+  try {
+    [clients, products, stock] = await Promise.all([getMaster('clients', true), getMaster('products'), getMaster('stock', true)]);
+  } catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); return; }
+  const avail = {};
+  stock.forEach(s => { avail[s.SKU] = s; });
+  const prods = products.filter(p => p.Active);
+  const prodOptions = '<option value="">Select product…</option>' + productOptionsHtml(prods,
+    p => esc(p.Name) + ' — avail ' + qty(avail[p.SKU] ? avail[p.SKU].Available : 0) + ' ' + esc(p.Unit),
+    p => 'data-price="' + num(p.UnitPrice) + '"');
+  const lineHtml = () => '<div class="line">' +
+    '<label class="field wide"><span>Product</span><select class="l-sku">' + prodOptions + '</select></label>' +
+    '<label class="field"><span>Qty</span><input type="number" min="0" step="any" class="l-qty"></label>' +
+    '<label class="field"><span>Unit price</span><input type="number" min="0" step="any" class="l-price"></label>' +
+    '<div class="field"><span>Amount</span><b class="l-amt">—</b></div>' +
+    '<button class="icon-btn l-del" title="Remove line" type="button">×</button>' +
+    // damaged stock sold as-is (from the set-aside stock): needs a description of the damage
+    '<div class="l-dmg-row"><label class="dmg-toggle"><input type="checkbox" class="l-dmg"> Damaged item, sold as-is</label>' +
+      '<span class="l-dmg-avail small muted"></span>' +
+      '<input class="l-dmgnote" placeholder="Describe the damage (e.g. dented can, torn outer box)" hidden></div></div>';
+
+  m.setBody(
+    '<div class="form-grid">' +
+      field('Client', inputHtml('n-client', '', 'list="dl-clients" autocomplete="off" placeholder="Type the client name, or pick one"'),
+        '(new names are registered)') + datalistHtml('dl-clients', clients.filter(c => c.Active).map(c => c.Name)) +
+      field('Client PO / reference', inputHtml('n-po', '')) +
+      field('Order date', inputHtml('n-date', S.boot.today, 'type="date"')) +
+    '</div>' +
+    '<div id="n-lead"></div>' +
+    '<div id="n-client-info"></div>' +
+    '<div id="n-newclient" hidden><div class="alert info"><b>New client.</b> It will be registered with this order (COD until Admin sets terms). Add how to reach them:</div>' +
+      '<div class="form-grid">' + field('Contact person', inputHtml('nc-contact', '')) + field('Phone', inputHtml('nc-phone', '', 'type="tel"')) +
+      field('Email', inputHtml('nc-email', '', 'type="email"'), '(for the quotation)') + '</div>' +
+      field('Delivery address', '<textarea id="nc-addr"></textarea>') + '</div>' +
+    '<h4 style="margin:14px 0 8px">Items</h4>' +
+    '<div class="lines-ed order" id="n-lines">' + lineHtml() + '</div>' +
+    '<div class="row"><button class="btn sm" id="n-add" type="button">+ Add item</button><div class="spacer"></div><div>Total: <b id="n-total" style="font-size:18px">' + money(0) + '</b></div></div>' +
+    '<div id="n-dmg-disc" class="dmg-disclaimer" hidden><b>Disclaimer for damaged items</b> (printed on the quotation, DR and SI):<br>' + esc(S.boot.settings.damagedDisclaimer || '') +
+      '<br><span class="small">Set the discounted price on the damaged line. It needs approval from the <b>OM or Sales Manager</b> (with PIN) before the quotation. Inform the client of the damage.</span></div>' +
+    field('Notes', '<textarea id="n-notes" placeholder="Special instructions"></textarea>'));
+
+  const el = m.el;
+  const linesEl = el.querySelector('#n-lines');
+  const leadNote = () => { el.querySelector('#n-lead').innerHTML = leadTimeNoteHtml({ OrderDate: val(el, 'n-date') || S.boot.today }); };
+  el.querySelector('#n-date').addEventListener('change', leadNote);
+  leadNote();
+  const recalc = () => {
+    let total = 0, anyDmg = false;
+    linesEl.querySelectorAll('.line').forEach(line => {
+      const a = num(line.querySelector('.l-qty').value) * num(line.querySelector('.l-price').value);
+      total += a;
+      line.querySelector('.l-amt').textContent = a ? money(a) : '—';
+      // damaged option: how many damaged (set aside, not expired) can be sold
+      const s = avail[line.querySelector('.l-sku').value];
+      const dmg = line.querySelector('.l-dmg').checked;
+      const dAvail = s ? num(s.DamagedAvailable) : 0;
+      line.classList.toggle('is-dmg', dmg);
+      line.querySelector('.l-dmgnote').hidden = !dmg;
+      const opt = line.querySelector('.l-sku').selectedOptions[0];
+      const list = opt && opt.dataset.price ? num(opt.dataset.price) : 0, price = num(line.querySelector('.l-price').value);
+      const off = dmg && list > 0 && price < list ? ' · ' + Math.round((1 - price / list) * 100) + '% off regular ' + money(list) : '';
+      line.querySelector('.l-dmg-avail').textContent = !s ? '' : dmg
+        ? dAvail + ' damaged available' + (num(line.querySelector('.l-qty').value) > dAvail ? ' · not enough damaged stock' : '') + off
+        : (dAvail ? dAvail + ' damaged in set-aside' : '');
+      if (dmg) anyDmg = true;
+    });
+    el.querySelector('#n-total').textContent = money(total);
+    el.querySelector('#n-dmg-disc').hidden = !anyDmg;
+  };
+  linesEl.addEventListener('change', e => {
+    if (e.target.classList.contains('l-sku')) {
+      const opt = e.target.selectedOptions[0];
+      const price = e.target.closest('.line').querySelector('.l-price');
+      price.value = opt && opt.dataset.price ? opt.dataset.price : '';
+    }
+    recalc();
+  });
+  linesEl.addEventListener('input', recalc);
+  linesEl.addEventListener('click', e => {
+    if (e.target.classList.contains('l-del') && linesEl.querySelectorAll('.line').length > 1) { e.target.closest('.line').remove(); recalc(); }
+  });
+  el.querySelector('#n-add').onclick = () => linesEl.insertAdjacentHTML('beforeend', lineHtml());
+  const findClient = () => { const n = val(el, 'n-client').trim().toLowerCase(); return n ? clients.find(x => x.Active && String(x.Name).trim().toLowerCase() === n) : null; };
+  el.querySelector('#n-client').oninput = el.querySelector('#n-client').onchange = () => {
+    const c = findClient();
+    const info = el.querySelector('#n-client-info');
+    el.querySelector('#n-newclient').hidden = !!c || !val(el, 'n-client').trim();
+    if (!c) { info.innerHTML = ''; return; }
+    info.innerHTML = '<div class="alert ' + (c.Outstanding > 0 ? 'warn' : 'info') + '">' +
+      '<b>' + esc(c.Name) + '</b> · Terms: ' + esc(c.PaymentTerms || 'COD') +
+      (num(c.CreditLimit) ? ' · Credit limit ' + money(c.CreditLimit) : '') +
+      '<br>' + (c.Outstanding > 0
+        ? 'Outstanding balance: <b>' + money(c.Outstanding) + '</b>. Admin / Accounting should contact the client about receivables.'
+        : 'No outstanding balance.') + '</div>';
+  };
+
+  m.setActions([
+    { label: 'Cancel' },
+    { label: 'Create order', cls: 'primary', onClick: async () => {
+      const lines = [];
+      linesEl.querySelectorAll('.line').forEach(line => {
+        const sku = line.querySelector('.l-sku').value;
+        const dmg = line.querySelector('.l-dmg').checked;
+        if (sku) lines.push({ sku: sku, qty: line.querySelector('.l-qty').value, unitPrice: line.querySelector('.l-price').value,
+          condition: dmg ? 'DAMAGED' : '', damageNote: dmg ? line.querySelector('.l-dmgnote').value : '' });
+      });
+      const known = findClient();
+      const r = await call('createOrder', {
+        clientId: known ? known.ClientID : '', clientName: val(el, 'n-client').trim(),
+        newClient: known ? null : { ContactPerson: val(el, 'nc-contact'), Phone: val(el, 'nc-phone'), Email: val(el, 'nc-email'), Address: val(el, 'nc-addr') },
+        clientPO: val(el, 'n-po'), orderDate: val(el, 'n-date'), notes: val(el, 'n-notes'), lines: lines,
+      });
+      if (!known) S.cache.clients = null;
+      toast('Order ' + r.orderId + ' created. ' + r.balanceNote, r.outstanding > 0 ? '' : 'ok');
+      if (S.refresh) S.refresh();
+      openOrder(r.orderId);
+    } },
+  ]);
+}
+
+/* ---------------- order detail ---------------- */
+
+async function openOrder(id) {
+  if (S.orderModal) S.orderModal.close();
+  const m = openModal({ title: 'Order ' + id, wide: true, body: loadingHtml() });
+  S.orderModal = m;
+  try {
+    const d = await call('getOrder', { orderId: id });
+    renderOrder(m, d);
+  } catch (e) {
+    m.setBody('<div class="alert bad">' + esc(e.message) + '</div>');
+  }
+}
+
+function renderOrder(m, d) {
+  const o = d.order, c = d.client || {};
+  const cancelled = o.Status === 'CANCELLED';
+  m.setTitle('Order ' + o.OrderID + ' — ' + o.ClientName);
+
+  const stepper = '<div class="stepper">' + S.boot.flow.map((f, i) => {
+    const cls = cancelled ? '' : (i < d.flowIndex || o.Status === 'DELIVERED' ? 'done' : (i === d.flowIndex ? 'current' : ''));
+    return '<div class="step ' + cls + '"><div class="dot">' + (cls === 'done' ? '✓' : i + 1) + '</div>' + esc(f.label) + '</div>';
+  }).join('') + '</div>';
+
+  let next = '';
+  if (cancelled) next = '<div class="alert bad"><b>Cancelled.</b> See the history below for the reason.</div>';
+  else if (o.Status === 'DELIVERED') next = '<div class="alert ok"><b>Delivered</b> ' + niceDate(o.DeliveredAt) + ' — received by ' + esc(o.ReceivedBy) + (o.DeliveryType === '3rd Party' ? ' via ' + esc(o.CourierName) : '') + '.</div>';
+  else if (o.Status === 'SCHEDULED' && d.docs) {   // DR (Admin / Sales) and SI (Accounting) are made separately
+    const dd = d.docs, part = (need, can, act, label, who) => need
+      ? (can ? '<button class="btn primary" data-act="' + act + '">' + label + ' →</button>' : '<span class="small muted">' + label + ': waiting for ' + who + '</span>')
+      : '<span class="badge ok">' + label.replace('Generate ', '') + ' ready</span>';
+    next = '<div class="next-box"><div class="t">Next step: <b>Generate DR &amp; SI</b><div class="small muted">DR by Admin / Sales · SI by Accounting · then OM / GM approval</div></div>' +
+      '<div class="row">' + part(dd.needDR, dd.canDR, 'prepareDR', 'Generate DR', 'Admin / Sales') + part(dd.needSI, dd.canSI, 'prepareSI', 'Generate SI', 'Accounting') + '</div></div>';
+  }
+  else if (d.nextAction) {
+    next = '<div class="next-box"><div class="t">Next step: <b>' + esc(d.nextAction.label) + '</b>' +
+      (d.nextAction.allowed ? '' : '<div class="small muted">Waiting for: ' + esc(rolesFor(d.nextAction.perm)) + '</div>') + '</div>' +
+      (d.nextAction.allowed ? '<button class="btn primary" id="o-next">' + esc(d.nextAction.label) + ' →</button>' : '') + '</div>';
+  }
+
+  const alerts = [];
+  if (!cancelled && o.PaymentVerified === 'Pending') {
+    alerts.push('<div class="alert warn"><b>Payment confirmed by Sales</b>, waiting for Accounting / Admin to verify.' +
+      (d.canVerifyPayment ? ' <button class="btn sm primary" data-act="verifyPayment">Verify payment</button>' : '') + '</div>');
+  }
+  if (d.outstanding > 0 && !cancelled && o.Status !== 'DELIVERED') alerts.push('<div class="alert warn">Client has other unpaid balances of <b>' + money(d.outstanding) + '</b>. Admin / Accounting to follow up on receivables.</div>');
+  if (o.NearExpiryNote) alerts.push('<div class="alert warn"><b>Near-expiry stock:</b> ' + esc(o.NearExpiryNote) + '<br>Client informed: ' + esc(o.ClientInformedExpiry) + '</div>');
+  if (d.lines.some(l => String(l.Condition || '').toUpperCase() === 'DAMAGED')) {
+    alerts.push('<div class="dmg-disclaimer"><b>Includes damaged items sold as-is.</b> Disclaimer on the quotation, DR and SI: ' +
+      esc(o.DamagedDisclaimer || S.boot.settings.damagedDisclaimer || '') + '</div>');
+    if (!cancelled) alerts.push(damagedPricePanel(d));
+  }
+
+  const kv = (label, value) => '<div><span>' + esc(label) + '</span><b>' + (value || '—') + '</b></div>';
+  const info = '<div class="kv">' +
+    kv('Client', esc(o.ClientName) + (c.ContactPerson ? '<div class="small muted">' + esc(c.ContactPerson) + ' · ' + esc(c.Phone) + '</div>' : '')) +
+    kv('Terms', esc(o.PaymentTerms)) +
+    kv('Client PO', esc(o.ClientPO)) +
+    kv('Order date', niceDate(o.OrderDate)) +
+    kv('Total', money(o.Total) + (num(o.VatAmount) ? '<div class="small muted">incl. VAT ' + money(o.VatAmount) + '</div>' : '')) +
+    kv('Payment', o.PaymentStatus ? esc(o.PaymentStatus) + (num(o.PaidAmount) ? '<div class="small muted">Paid ' + money(o.PaidAmount) + '</div>' : '') : '') +
+    kv('Delivery', o.DeliveryDate ? niceDate(o.DeliveryDate) + ' ' + esc(o.DeliverySlot) + '<div class="small muted">' + esc([o.DispatcherName, o.Vehicle].filter(Boolean).join(' · ')) + (d.dayLoad ? ' · ' + d.dayLoad + ' deliveries that day' : '') + '</div>' : '') +
+    kv('DR / SI', o.DRNo ? esc(o.DRNo) + ' / ' + esc(o.SINo) + (o.DocsApprovedBy ? '<div class="small muted">Approved by ' + esc(o.DocsApprovedBy) + '</div>' : '<div class="small muted">Not yet approved</div>') : '') +
+    '</div>';
+
+  const links = [];
+  if (o.QuoteUrl) links.push('<a href="' + esc(o.QuoteUrl) + '" target="_blank">Quotation ' + esc(o.QuoteNo) + '</a>');
+  if (o.OrderFormUrl) links.push('<a href="' + esc(o.OrderFormUrl) + '" target="_blank">Order Form</a>');
+  if (o.DRUrl) links.push('<a href="' + esc(o.DRUrl) + '" target="_blank">Delivery Receipt ' + esc(o.DRNo) + '</a>');
+  if (o.SIUrl) links.push('<a href="' + esc(o.SIUrl) + '" target="_blank">Sales Invoice ' + esc(o.SINo) + '</a>');
+  (o.ProofUrls || []).forEach(p => links.push('<a href="' + esc(p.url) + '" target="_blank">' + esc(p.label) + '</a>'));
+
+  const av = d.availability;
+  const avByLine = {};
+  if (av) av.lines.forEach(l => { avByLine[l.lineNo] = l; });
+  const lineCols = [
+    { label: 'Item', html: l => '<b>' + esc(l.ProductName) + '</b><div class="small muted">' + skuText(l.SKU) + '</div>' +
+      (String(l.Condition || '').toUpperCase() === 'DAMAGED' ? '<div class="dmg-tag">DAMAGED · AS-IS' + (l.DamageNote ? ': ' + esc(l.DamageNote) : '') + '</div>' : '') },
+    { label: 'Qty', html: l => qty(l.Qty) + ' ' + esc(l.Unit), r: true, cls: 'nowrap' },
+    { label: 'Unit price', html: l => money(l.UnitPrice), r: true },
+    { label: 'Amount', html: l => money(l.Amount), r: true },
+  ];
+  if (av) {
+    lineCols.push({ label: 'Stock check (FEFO)', html: l => {
+      const a = avByLine[l.LineNo];
+      if (!a) return '—';
+      return (a.shortage ? '<span class="badge bad">Short ' + qty(a.shortage) + '</span> ' : '<span class="badge ok">Available</span> ') +
+        '<span class="small muted">(' + qty(a.available) + (a.damaged ? ' damaged in set-aside' : ' on hand') + ')</span>' +
+        a.plan.map(p => '<div class="small">Lot <span class="mono">' + esc(p.lotNo) + '</span> · BB ' + niceDate(p.bbDate) + ' · ' + qty(p.qty) + ' ' + (p.expiryStatus === 'NEAR_EXPIRY' ? expiryBadge(p.expiryStatus, p.days) : '') + '</div>').join('');
+    } });
+  } else {
+    lineCols.push({ label: 'Lots released', html: l => (l.Allocation || []).map(p => '<div class="small">Lot <span class="mono">' + esc(p.lotNo) + '</span> · BB ' + niceDate(p.bbDate) + ' · ' + qty(p.qty) + '</div>').join('') || '—' });
+  }
+
+  const extra = [];
+  if (!cancelled && can('order.payment') && o.PaymentStatus && o.PaymentStatus !== 'Paid') extra.push('<button class="btn sm" data-act="collect">Record collection</button>');
+  const idx = d.flowIndex;
+  const fi = k => S.boot.flow.findIndex(f => f.key === k);
+  if (!cancelled && can('dispatch.schedule') && idx >= fi('SCHEDULED') && idx <= fi('CLIENT_NOTIFIED')) extra.push('<button class="btn sm" data-act="schedule">Reschedule</button>');
+  if (!cancelled && can('dispatch.deliver') && (o.Status === 'RELEASED' || o.Status === 'DELIVERED')) extra.push('<button class="btn sm" data-act="upload">Upload photo</button>');
+  if (!cancelled && o.Status !== 'DELIVERED' && can('order.cancel')) extra.push('<button class="btn sm danger" data-act="cancel">Cancel order</button>');
+
+  m.setBody(stepper + next + alerts.join('') +
+    '<div class="card" style="box-shadow:none">' + info +
+    (links.length ? '<hr class="sep"><div class="links small">' + links.join('') + '</div>' : '') +
+    (o.Notes ? '<hr class="sep"><div class="small"><b>Notes:</b> ' + esc(o.Notes) + '</div>' : '') + '</div>' +
+    tableHtml(lineCols, d.lines) +
+    (extra.length ? '<div class="row" style="margin-top:14px">' + extra.join('') + '</div>' : '') +
+    '<h4 style="margin:20px 0 6px">History</h4><ul class="log">' +
+    d.log.map(l => '<li><b>' + esc(l.Action) + '</b> · ' + niceDate(l.Timestamp) + ' · <span class="muted">' + esc(l.User) + '</span>' + (l.Notes ? '<div class="muted">' + esc(l.Notes) + '</div>' : '') + '</li>').join('') +
+    '</ul>');
+
+  const nb = m.el.querySelector('#o-next');
+  if (nb) nb.onclick = () => openAction(d, d.nextAction.action);
+  m.el.querySelectorAll('[data-act]').forEach(b => b.onclick = () => {
+    if (b.dataset.act === 'upload') openUpload(d);
+    else openAction(d, b.dataset.act);
+  });
+}
+
+/* ---------------- workflow step forms ---------------- */
+
+function availabilityTable(d) {
+  const av = d.availability;
+  if (!av) return '';
+  return tableHtml([
+    { label: 'Item', html: a => esc(a.name) },
+    { label: 'Ordered', html: a => qty(a.qty), r: true },
+    { label: 'Available', html: a => qty(a.available), r: true },
+    { label: 'Lots to use (first expiry, first out)', html: a => a.plan.map(p =>
+      '<div class="small">Lot <span class="mono">' + esc(p.lotNo) + '</span> · BB ' + niceDate(p.bbDate) + ' · ' + qty(p.qty) + ' ' +
+      (p.expiryStatus === 'NEAR_EXPIRY' ? expiryBadge(p.expiryStatus, p.days) : '') + '</div>').join('') +
+      (a.shortage ? '<span class="badge bad">Short ' + qty(a.shortage) + '</span>' : '') },
+  ], av.lines);
+}
+
+/* ---------- damaged items: discounted price, approved by the OM or Sales Manager (PIN) ---------- */
+
+function isDmgLine(l) { return String(l.Condition || '').toUpperCase() === 'DAMAGED'; }
+function damagedPriceTable(d, editable) {
+  return tableHtml([
+    { label: 'Damaged item', html: l => '<b>' + esc(l.ProductName) + '</b><div class="small muted">' + esc(l.DamageNote || '') + '</div>' },
+    { label: 'Qty', html: l => qty(l.Qty), r: true },
+    { label: 'Regular price', html: l => num(l.ListPrice) ? money(l.ListPrice) : '—', r: true },
+    { label: 'Damaged price', html: l => editable
+      ? '<input type="number" min="0" step="0.01" data-dprice="' + l.LineNo + '" value="' + num(l.UnitPrice) + '" style="width:110px">' : '<b>' + money(l.UnitPrice) + '</b>', r: true },
+    { label: 'Discount', html: l => '<span data-doff="' + l.LineNo + '">' + dmgOff(l.ListPrice, l.UnitPrice) + '</span>', r: true },
+  ], d.lines.filter(isDmgLine));
+}
+function dmgOff(list, price) {
+  list = num(list); price = num(price);
+  return list > 0 ? (price < list ? '<b>' + Math.round((1 - price / list) * 100) + '% off</b>' : 'No discount') : '—';
+}
+function bindDamagedPriceInputs(el, d) {
+  el.querySelectorAll('[data-dprice]').forEach(i => i.oninput = () => {
+    const l = d.lines.find(x => String(x.LineNo) === i.dataset.dprice);
+    el.querySelector('[data-doff="' + i.dataset.dprice + '"]').innerHTML = dmgOff(l.ListPrice, i.value);
+  });
+}
+function damagedPricePanel(d) {
+  const o = d.order, st = String(o.DamagedPriceStatus || 'PENDING').toUpperCase();
+  const quoted = d.flowIndex >= S.boot.flow.findIndex(f => f.key === 'QUOTED');
+  const badge = st === 'APPROVED' ? '<span class="badge ok">Approved</span>' : st === 'REJECTED' ? '<span class="badge bad">Rejected</span>' : '<span class="badge warn">Waiting for approval</span>';
+  const who = st === 'APPROVED' ? 'Approved by ' + esc(o.DamagedPriceBy) + (o.DamagedPriceAt ? ' · ' + niceDate(String(o.DamagedPriceAt).slice(0, 10)) : '')
+    : st === 'REJECTED' ? 'Rejected by ' + esc(o.DamagedPriceBy) + ': <b>' + esc(o.DamagedPriceNote) + '</b>'
+    : 'The OM or Sales Manager approves it with their PIN. Quotation and warehouse preparation are on hold until then.' + (o.DamagedPriceNote ? ' Note: ' + esc(o.DamagedPriceNote) : '');
+  const btns = [];
+  if (st === 'PENDING' && can('order.damaged.approve')) {
+    btns.push('<button class="btn sm primary" data-act="approveDamagedPrice">Approve price</button>', '<button class="btn sm" data-act="rejectDamagedPrice">Reject</button>');
+  }
+  if (st !== 'APPROVED' && !quoted && can('order.damaged.price')) btns.push('<button class="btn sm" data-act="setDamagedPrice">' + (st === 'REJECTED' ? 'Revise price' : 'Change price') + '</button>');
+  const lines = d.lines.filter(isDmgLine).map(l => esc(l.ProductName) + ': <b>' + money(l.UnitPrice) + '</b>' +
+    (num(l.ListPrice) ? ' <span class="muted">(regular ' + money(l.ListPrice) + ', ' + dmgOff(l.ListPrice, l.UnitPrice).replace(/<\/?b>/g, '') + ')</span>' : '')).join('<br>');
+  return '<div class="dmg-price ' + st.toLowerCase() + '"><div class="row"><b>Damaged-item price</b> ' + badge + '</div>' +
+    '<div class="small" style="margin:6px 0">' + lines + '</div><div class="small muted">' + who + '</div>' +
+    (btns.length ? '<div class="row" style="margin-top:8px">' + btns.join('') + '</div>' : '') + '</div>';
+}
+
+const ACTIONS = {
+  setDamagedPrice: {
+    title: 'Damaged-item price',
+    submit: 'Send for approval',
+    body: d => '<p>Set the discounted price for each damaged item. It goes to the <b>OM or Sales Manager</b> for approval (with their PIN).</p>' +
+      damagedPriceTable(d, true) + field('Note for the approver', inputHtml('a-note', '', 'placeholder="e.g. Client asked 30% off, dents on 6 of 10 cans"')),
+    onOpen: (el, d) => bindDamagedPriceInputs(el, d),
+    collect: el => ({ prices: Array.prototype.map.call(el.querySelectorAll('[data-dprice]'), i => ({ lineNo: i.dataset.dprice, unitPrice: i.value })), note: val(el, 'a-note') }),
+    done: () => 'Damaged-item price sent for approval.',
+  },
+  approveDamagedPrice: {
+    title: 'Approve damaged-item price',
+    submit: 'Approve price',
+    body: d => '<p>Check the discount on each damaged item. Approving lets the quotation and warehouse preparation continue.</p>' + damagedPriceTable(d, false) +
+      field('Note (optional)', inputHtml('a-note', '')),
+    collect: el => ({ note: val(el, 'a-note') }),
+    done: () => 'Damaged-item price approved.',
+  },
+  rejectDamagedPrice: {
+    title: 'Reject damaged-item price',
+    submit: 'Reject',
+    body: d => damagedPriceTable(d, false) + field('Reason (sales sees this)', inputHtml('a-reason', '', 'placeholder="e.g. Max 20% off for dented cans"')),
+    collect: el => ({ reason: val(el, 'a-reason') }),
+    done: () => 'Rejected. Sales will revise the price.',
+  },
+  checkStock: {
+    title: 'Stock check',
+    submit: 'Confirm stock check',
+    body: d => {
+      const av = d.availability || { anyShort: false, anyNear: false };
+      return '<p class="muted">Sales checks that every item is available. The warehouse picks first-expiry-first-out and deducts the stock when it prepares the items.</p>' +
+        availabilityTable(d) +
+        (av.anyShort ? '<div class="alert bad">Some items are short. Edit the order with the client, or wait for incoming stock.</div>' : '') +
+        (av.anyNear ? '<div class="alert warn">Some stock expires within ' + S.boot.settings.nearExpiryMonths + ' months. Inform the client before continuing.</div>' +
+          checkHtml('a-informed', 'I confirm the client was informed about the near-expiry stock and agreed to proceed.') +
+          field('How / when was the client informed?', inputHtml('a-notes', '', 'placeholder="e.g., Called Ms. Santos 11/06, OK with BB Jan 2027"')) : '');
+    },
+    collect: el => ({ clientInformed: val(el, 'a-informed'), notes: val(el, 'a-notes') }),
+    done: () => 'Stock check recorded.',
+  },
+  sendQuote: {
+    title: 'Prepare quotation',
+    submit: 'Generate quotation',
+    body: d => '<p>Creates a quotation PDF with the next QT number and saves it to Drive. The client should approve or acknowledge it.</p>' +
+      (d.client.Email
+        ? checkHtml('a-email', 'Email the quotation to <b>' + esc(d.client.Email) + '</b>', true)
+        : '<div class="alert info">This client has no email on file. Download the PDF after generating and send it manually.</div>'),
+    collect: el => ({ sendEmail: !!val(el, 'a-email') }),
+    done: () => 'Quotation generated.',
+  },
+  clientApproved: {
+    title: 'Client approved the quotation',
+    submit: 'Confirm order',
+    body: () => '<p>Once the client approves, the order will be processed.</p>' +
+      field('Approval reference', inputHtml('a-ref', '', 'placeholder="e.g., Signed quotation received by email 11/06"')),
+    collect: el => ({ reference: val(el, 'a-ref') }),
+    done: () => 'Order confirmed.',
+  },
+  payment: {
+    title: 'Order payment',
+    body: d => {
+      const o = d.order, c = d.client;
+      if (num(c.TermsDays) > 0) {
+        const exposure = num(d.outstanding) + num(o.Total);
+        const limit = num(c.CreditLimit);
+        const over = limit > 0 && exposure > limit;
+        return '<p>This client has terms (<b>' + esc(c.PaymentTerms || c.TermsDays + ' days') + '</b>). Check the total amount against the client\'s credit before putting the order on delivery schedule.</p>' +
+          '<div class="kv"><div><span>Other unpaid orders</span><b>' + money(d.outstanding) + '</b></div><div><span>This order</span><b>' + money(o.Total) + '</b></div>' +
+          '<div><span>Total exposure</span><b>' + money(exposure) + '</b></div><div><span>Credit limit</span><b>' + (limit ? money(limit) : 'Not set') + '</b></div></div>' +
+          (over ? '<div class="alert bad">Credit limit exceeded by ' + money(exposure - limit) + '. Collect payment first, or OM / GM can override.</div>' +
+            (can('order.credit.override') ? checkHtml('a-override', 'Override: approve this order on credit anyway (OM / GM).') : '')
+            : '<div class="alert ok">Within credit limit.</div>') +
+          field('Notes', inputHtml('a-notes', ''));
+      }
+      return '<p>This client has <b>no terms</b>. Full payment is required before the warehouse prepares the items.</p>' +
+        (can('order.payment.verify') ? '' : '<div class="alert info">Accounting / Admin will verify the payment you confirm here.</div>') +
+        '<div class="form-grid">' + field('Amount received', inputHtml('a-amount', num(o.Total).toFixed(2), 'type="number" step="0.01" min="0"')) +
+        field('Payment reference', inputHtml('a-ref', '', 'placeholder="OR no., bank / GCash ref"')) + '</div>';
+    },
+    submit: 'Confirm',
+    collect: el => ({ amount: val(el, 'a-amount'), reference: val(el, 'a-ref'), override: !!val(el, 'a-override'), notes: val(el, 'a-notes') }),
+    done: () => 'Payment step completed.',
+  },
+  stockOut: {
+    title: 'Prepare items for dispatch',
+    submit: 'Prepare items & create Order Form',
+    body: d => '<p>The warehouse prepares the items for this order. These lots are deducted from inventory (first expiry, first out) and an Order Form (pick list) is created.</p>' + availabilityTable(d),
+    collect: () => ({}),
+    done: () => 'Items prepared. Order Form is ready; set the delivery schedule next.',
+  },
+  schedule: {
+    title: 'Delivery schedule',
+    submit: 'Save schedule',
+    body: d => {
+      const o = d.order;
+      return '<p class="muted">Check the Dispatch Tracker for available slots. Capacity: ' + S.boot.settings.maxDeliveries + ' deliveries per day.</p>' +
+        '<div class="form-grid">' +
+        leadTimeNoteHtml(o) +
+        field('Delivery date', inputHtml('a-date', o.DeliveryDate || '', 'type="date" min="' + S.boot.today + '"')) +
+        field('Time slot', selectHtml('a-slot', ['AM', 'PM', 'Whole day'], o.DeliverySlot || 'AM')) +
+        field('Dispatcher / courier', inputHtml('a-disp', o.DispatcherName || '', 'placeholder="Name, or courier company"')) +
+        field('Vehicle / plate no.', inputHtml('a-veh', o.Vehicle || '')) +
+        '</div><div id="a-load" class="small muted"></div>' +
+        '<div id="a-rush-box" hidden><div class="alert warn" id="a-rush-msg"></div>' +
+          checkHtml('a-rush', 'Rush delivery (sooner than the standard lead time)') +
+          field('Reason for rush', inputHtml('a-rush-why', '', 'placeholder="e.g. Client event moved to Friday, approved by OM"')) + '</div>' +
+        checkHtml('a-force', 'Schedule anyway, even if the day is full.');
+    },
+    onOpen: (el) => {
+      const dateEl = el.querySelector('#a-date');
+      const show = async () => {
+        if (!dateEl.value) return;
+        const out = el.querySelector('#a-load');
+        out.textContent = 'Checking schedule…';
+        try {
+          const t = await call('dispatchTracker', { from: dateEl.value, days: 1 });
+          const day = t.days[0];
+          out.innerHTML = day.orders.length + ' of ' + t.capacity + ' deliveries booked on this date' +
+            (day.orders.length ? ': ' + day.orders.map(x => esc(x.ClientName) + ' (' + esc(x.DeliverySlot || '') + ')').join(', ') : '.');
+        } catch (e) { out.textContent = ''; }
+      };
+      // Standard lead time: a date before the earliest standard date shows the rush option
+      const earliest = earliestDelivery(d.order);
+      const rushCheck = () => {
+        const rush = !!dateEl.value && dateEl.value < earliest;
+        el.querySelector('#a-rush-box').hidden = !rush;
+        if (rush) el.querySelector('#a-rush-msg').textContent = 'This is sooner than the standard ' + S.boot.settings.leadDays +
+          '-day lead time (earliest ' + niceDate(earliest) + '). Tick Rush delivery and give the reason to continue.';
+      };
+      if (!dateEl.value && earliest >= S.boot.today) dateEl.value = earliest;
+      dateEl.onchange = () => { rushCheck(); show(); };
+      rushCheck();
+      show();
+    },
+    collect: el => ({ date: val(el, 'a-date'), slot: val(el, 'a-slot'), dispatcher: val(el, 'a-disp'), vehicle: val(el, 'a-veh'), force: val(el, 'a-force'),
+      rush: val(el, 'a-rush'), rushReason: val(el, 'a-rush-why') }),
+    done: () => 'Delivery scheduled.',
+  },
+  prepareDR: {
+    title: 'Generate Delivery Receipt',
+    submit: 'Generate DR',
+    body: d => '<p>Assigns the next Delivery Receipt number and creates the DR.</p>' +
+      '<div class="alert info">The Sales Invoice is made by <b>Accounting</b>. When both are ready they go to the <b>OM or GM</b> for approval.</div>',
+    collect: () => ({}),
+    done: () => 'DR generated.',
+  },
+  prepareSI: {
+    title: 'Generate Sales Invoice',
+    submit: 'Generate SI',
+    body: d => '<p>Assigns the next Sales Invoice number and creates the SI.</p>' +
+      '<div class="alert info">The Delivery Receipt is made by <b>Admin / Sales</b>. When both are ready they go to the <b>OM or GM</b> for approval.</div>',
+    collect: () => ({}),
+    done: () => 'SI generated.',
+  },
+  verifyPayment: {
+    title: 'Verify payment',
+    submit: 'Payment verified',
+    body: d => '<p>Sales confirmed this payment. Check it against the bank / OR records.</p><div class="kv">' +
+      '<div><span>Amount</span><b>' + money(d.order.PaidAmount || 0) + '</b></div><div><span>Reference</span><b>' + esc(d.order.PaymentRef || '—') + '</b></div>' +
+      '<div><span>Status</span><b>' + esc(d.order.PaymentStatus || '') + '</b></div></div>' + field('Notes', inputHtml('a-notes', '')),
+    collect: el => ({ notes: val(el, 'a-notes') }),
+    done: () => 'Payment verified.',
+  },
+  prepareDocs: {
+    title: 'Prepare DR & SI',
+    submit: 'Generate DR & SI',
+    body: () => '<p>Assigns the next Delivery Receipt and Sales Invoice numbers and generates both PDFs.</p>' +
+      '<div class="alert info">They will be marked <b>FOR APPROVAL</b> until the OM or GM approves them.</div>',
+    collect: () => ({}),
+    done: () => 'DR & SI generated and sent for approval.',
+  },
+  approveDocs: {
+    title: 'Approve DR & SI',
+    submit: 'Approve & sign',
+    body: d => '<p>Review the documents, then approve. Your name and the time will be printed as the approver.</p>' +
+      '<div class="links"><a href="' + esc(d.order.DRUrl) + '" target="_blank">Open DR ' + esc(d.order.DRNo) + '</a><a href="' + esc(d.order.SIUrl) + '" target="_blank">Open SI ' + esc(d.order.SINo) + '</a></div>' +
+      field('Notes (required if returning for correction)', '<textarea id="a-notes"></textarea>') +
+      field('If returning, which document needs correcting?', selectHtml('a-which', [['BOTH', 'Both DR & SI'], ['DR', 'DR only (back to Admin / Sales)'], ['SI', 'SI only (back to Accounting)']], 'BOTH')),
+    extra: d => [{ label: 'Return for correction', cls: 'danger', onClick: async el => {
+      await call('orderAction', { orderId: d.order.OrderID, action: 'returnDocs', data: { notes: val(el, 'a-notes'), which: val(el, 'a-which') } });
+      afterAction(d.order.OrderID, 'Returned for correction.');
+    } }],
+    collect: el => ({ notes: val(el, 'a-notes') }),
+    done: () => 'DR & SI approved.',
+  },
+  notifyClient: {
+    title: 'Notify client',
+    submit: 'Mark client as notified',
+    body: d => {
+      const o = d.order;
+      const opts = (d.client.Email ? [['Email', 'Email (sent by the system to ' + d.client.Email + ')']] : []).concat([['Phone call', 'Phone call'], ['SMS', 'SMS'], ['Viber', 'Viber'], ['Other', 'Other']]);
+      return '<p>Tell the client the expected delivery schedule:</p>' +
+        '<div class="alert info"><b>' + niceDate(o.DeliveryDate) + ' ' + esc(o.DeliverySlot) + '</b> · DR ' + esc(o.DRNo) + ' · SI ' + esc(o.SINo) + '</div>' +
+        field('How', selectHtml('a-method', opts, opts[0][0])) +
+        field('Notes', inputHtml('a-notes', '', 'placeholder="e.g., Spoke with Ms. Santos, receiver will be at the back gate"'));
+    },
+    collect: el => ({ method: val(el, 'a-method'), notes: val(el, 'a-notes') }),
+    done: () => 'Client notified.',
+  },
+  release: {
+    title: 'Release items to dispatcher',
+    submit: 'Release',
+    body: d => '<p>Prepare the order exactly as listed in the Order Form, then hand the goods, DR and SI to the dispatcher.</p>' +
+      (d.order.OrderFormUrl ? '<div class="links"><a href="' + esc(d.order.OrderFormUrl) + '" target="_blank">Open Order Form</a><a href="' + esc(d.order.DRUrl) + '" target="_blank">DR</a><a href="' + esc(d.order.SIUrl) + '" target="_blank">SI</a></div>' : '') +
+      checkHtml('a-tally', 'Goods prepared per Order Form (items, LOT numbers, quantities) and <b>tally with the system</b>. Released to <b>' + esc(d.order.DispatcherName || 'dispatcher') + '</b>.') +
+      field('Notes', inputHtml('a-notes', '')),
+    collect: el => ({ tally: val(el, 'a-tally'), notes: val(el, 'a-notes') }),
+    done: () => 'Released to dispatcher.',
+  },
+  deliver: {
+    title: 'Confirm delivery',
+    submit: 'Confirm delivered',
+    body: d => {
+      const proofs = d.order.ProofUrls || [];
+      return '<p>The DR and SI must be signed by the client. For 3rd-party couriers, the courier signs and you take a photo of their ID.</p>' +
+        '<div class="form-grid">' +
+        field('Delivery by', selectHtml('a-type', [['Internal', 'Our dispatcher'], ['3rd Party', '3rd-party courier']], 'Internal')) +
+        field('Received by (client representative)', inputHtml('a-recv', '')) +
+        '</div>' +
+        '<div id="a-courier" hidden>' + field('Courier name / company', inputHtml('a-cname', d.order.DispatcherName || '')) +
+          field('Photo of courier ID', '<input type="file" id="a-idfile" accept="image/*">') + '</div>' +
+        field('Photo of signed DR & SI', '<input type="file" id="a-docs" accept="image/*,application/pdf" multiple>',
+          proofs.filter(p => p.kind === 'SIGNED_DOCS').length ? '(already uploaded: ' + proofs.filter(p => p.kind === 'SIGNED_DOCS').length + ')' : '(required)') +
+        field('Notes', inputHtml('a-notes', ''));
+    },
+    onOpen: el => {
+      const t = el.querySelector('#a-type');
+      t.onchange = () => { el.querySelector('#a-courier').hidden = t.value !== '3rd Party'; };
+    },
+    collect: async (el, d) => {
+      const docs = el.querySelector('#a-docs').files;
+      const id = el.querySelector('#a-idfile').files;
+      const proofs = d.order.ProofUrls || [];
+      const third = val(el, 'a-type') === '3rd Party';
+      if (!val(el, 'a-recv')) throw new Error('Enter who received the goods.');
+      const noProof = false;
+      if (!docs.length && !proofs.some(p => p.kind === 'SIGNED_DOCS')) throw new Error('Add a photo of the DR and SI signed by the client. It is required to complete the delivery.');
+      if (third && !val(el, 'a-cname')) throw new Error('Enter the courier name.');
+      if (third && !id.length && !proofs.some(p => p.kind === 'COURIER_ID')) throw new Error('Add a photo of the courier\'s ID.');
+      for (let i = 0; i < docs.length; i++) await uploadFile(d.order.OrderID, 'SIGNED_DOCS', docs[i]);
+      if (val(el, 'a-type') === '3rd Party' && id.length) await uploadFile(d.order.OrderID, 'COURIER_ID', id[0]);
+      return { deliveryType: val(el, 'a-type'), receivedBy: val(el, 'a-recv'), courierName: val(el, 'a-cname'), notes: val(el, 'a-notes'), noProof: noProof };
+    },
+    done: () => 'Delivery confirmed. Order complete.',
+  },
+  collect: {
+    title: 'Record collection',
+    submit: 'Save payment',
+    body: d => '<p>Balance on this order: <b>' + money(num(d.order.Total) - num(d.order.PaidAmount)) + '</b></p>' +
+      '<div class="form-grid">' + field('Amount collected', inputHtml('a-amount', (num(d.order.Total) - num(d.order.PaidAmount)).toFixed(2), 'type="number" step="0.01" min="0"')) +
+      field('Reference', inputHtml('a-ref', '', 'placeholder="OR no., check no., bank ref"')) + '</div>',
+    collect: el => ({ amount: val(el, 'a-amount'), reference: val(el, 'a-ref') }),
+    done: () => 'Payment recorded.',
+  },
+  cancel: {
+    title: 'Cancel order',
+    submit: 'Cancel order',
+    body: d => (d.flowIndex >= S.boot.flow.findIndex(f => f.key === 'STOCKED_OUT')
+      ? '<div class="alert warn">This order was already stocked out. Cancelling returns the goods to their original lots.</div>' : '') +
+      field('Reason', '<textarea id="a-reason"></textarea>'),
+    collect: el => ({ reason: val(el, 'a-reason') }),
+    done: () => 'Order cancelled.',
+  },
+};
+
+function openAction(d, action) {
+  const def = ACTIONS[action];
+  if (!def) { toast('Unknown step: ' + action, 'bad'); return; }
+  const actions = [{ label: 'Back' }].concat(def.extra ? def.extra(d) : []).concat([{
+    label: def.submit || 'Confirm', cls: 'primary',
+    onClick: async el => {
+      const data = await def.collect(el, d);
+      await call('orderAction', { orderId: d.order.OrderID, action: action, data: data });
+      afterAction(d.order.OrderID, def.done ? def.done() : 'Saved.');
+    },
+  }]);
+  const m = openModal({ title: def.title + ' — ' + d.order.OrderID, body: def.body(d), actions: actions });
+  if (def.onOpen) def.onOpen(m.el, d);
+}
+
+function afterAction(orderId, msg) {
+  toast(msg, 'ok');
+  S.cache.stock = null;
+  openOrder(orderId);
+  if (S.refresh) S.refresh();
+}
+
+/* ---------------- uploads ---------------- */
+
+/* Photos are compressed on the phone / PC before upload:
+   longest side at most 1280 px, JPEG, aiming for ~250 KB (quality steps down, then size steps down).
+   A 4 MB phone photo usually becomes 150–300 KB and stays readable (signatures, labels, damage). */
+const PHOTO_MAX_SIDE = 1280;
+const PHOTO_TARGET_BYTES = 250 * 1024;
+const PDF_MAX_BYTES = 5 * 1024 * 1024;
+
+function sizeLabel(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+
+function fileToPayload(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read ' + file.name));
+    reader.onload = () => {
+      const raw = { fileName: file.name, mimeType: file.type || 'application/octet-stream',
+        data: String(reader.result).split(',')[1], before: file.size, after: file.size };
+      const notPhoto = () => {
+        if (file.size > PDF_MAX_BYTES) {
+          reject(new Error(file.name + ' is ' + sizeLabel(file.size) + '. Files that are not photos must be under ' +
+            sizeLabel(PDF_MAX_BYTES) + '. Take a photo of it instead.'));
+        } else resolve(raw);
+      };
+      if (!/^image\//.test(file.type) || file.type === 'image/gif') { notPhoto(); return; }
+      const img = new Image();
+      img.onload = () => {
+        const longest = Math.max(img.width, img.height);
+        let side = Math.min(PHOTO_MAX_SIDE, longest), q = 0.72, url = '';
+        for (let i = 0; i < 8; i++) {
+          const sc = side / longest;
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.round(img.width * sc));
+          c.height = Math.max(1, Math.round(img.height * sc));
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = '#fff';                       // transparent PNG areas become white, not black
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          url = c.toDataURL('image/jpeg', q);
+          if (url.length * 0.75 <= PHOTO_TARGET_BYTES) break;
+          if (q > 0.5) q = Math.round((q - 0.08) * 100) / 100; else side = Math.round(side * 0.85);
+        }
+        const data = url.split(',')[1];
+        const after = Math.round(data.length * 0.75);
+        if (file.type === 'image/jpeg' && after >= file.size) { resolve(raw); return; }   // original already smaller
+        resolve({ fileName: file.name.replace(/\.\w+$/, '') + '.jpg', mimeType: 'image/jpeg', data: data, before: file.size, after: after });
+      };
+      img.onerror = notPhoto;   // e.g., HEIC on some browsers: sent as-is if small enough
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadFile(orderId, kind, file) {
+  const p = await fileToPayload(file);
+  toast('Uploading ' + p.fileName + ' (' + (p.after < p.before ? sizeLabel(p.before) + ' → ' : '') + sizeLabel(p.after) + ')…');
+  return call('uploadProof', { orderId: orderId, kind: kind, fileName: p.fileName, mimeType: p.mimeType, data: p.data });
+}
+
+function openUpload(d) {
+  openModal({
+    title: 'Upload photo — ' + d.order.OrderID,
+    body: field('Type', selectHtml('u-kind', [['SIGNED_DOCS', 'Signed DR & SI'], ['COURIER_ID', 'Courier ID'], ['OTHER', 'Other']], 'SIGNED_DOCS')) +
+      field('Photo or PDF', '<input type="file" id="u-file" accept="image/*,application/pdf">'),
+    actions: [{ label: 'Cancel' }, { label: 'Upload', cls: 'primary', onClick: async el => {
+      const f = el.querySelector('#u-file').files[0];
+      if (!f) throw new Error('Choose a file.');
+      await uploadFile(d.order.OrderID, val(el, 'u-kind'), f);
+      afterAction(d.order.OrderID, 'Uploaded.');
+    } }],
+  });
+}
+
+/* =====================================================================
+   DISPATCH HISTORY: pending dispatches, delivered orders, missing DR photos
+   ===================================================================== */
+
+VIEWS.dispatchHistory = async function (v, params) {
+  const ym = S.boot.today.slice(0, 8) + '01';
+  let tab = (params && params.tab) || 'pending';
+  v.innerHTML = '<div class="toolbar">' +
+      '<label class="row small">Delivered from ' + inputHtml('dh-from', ym, 'type="date" style="width:auto"') + '</label>' +
+      '<label class="row small">to ' + inputHtml('dh-to', S.boot.today, 'type="date" style="width:auto"') + '</label>' +
+      '<input type="search" id="dh-q" placeholder="Search order, client, DR no., dispatcher…" style="flex:1;max-width:320px">' +
+      reportBtnHtml('dh-export') + '</div>' +
+    '<div id="dh-kpis"></div><div class="seg" id="dh-tabs"></div><div id="dh-body"></div>';
+  const body = v.querySelector('#dh-body');
+  let d = null;
+  const dt = x => x ? niceDate(String(x).slice(0, 10)) : '—';
+  const render = () => {
+    if (!d) return;
+    const k = d.kpis;
+    v.querySelector('#dh-kpis').innerHTML = '<div class="month-sum">' +
+      '<div><span>Pending dispatch</span><b>' + k.pending + '</b></div>' +
+      '<div' + (k.overdue ? ' class="end"' : '') + '><span>Late (1+ day)</span><b>' + k.overdue + '</b></div>' +
+      '<div><span>Due today</span><b>' + k.dueToday + '</b></div>' +
+      '<div><span>Not scheduled</span><b>' + k.unscheduled + '</b></div>' +
+      '<div><span>Delivered (range)</span><b>' + k.delivered + '</b></div>' +
+      '<div><span>On time</span><b>' + (k.onTimePct === null ? '—' : k.onTimePct + '%') + '</b></div></div>';
+    const tabs = [['pending', 'Pending (' + k.pending + ')'], ['delivered', 'Delivered (' + k.delivered + ')'], ['noproof', 'No DR photo (' + k.noProof + ')']];
+    v.querySelector('#dh-tabs').innerHTML = tabs.map(t => '<button type="button" data-tab="' + t[0] + '"' + (t[0] === tab ? ' class="on"' : '') + '>' + esc(t[1]) + '</button>').join('');
+    v.querySelectorAll('#dh-tabs [data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; render(); });
+    const q = val(v, 'dh-q').toLowerCase();
+    const match = r => !q || [r.OrderID, r.ClientName, r.DRNo, r.SINo, r.DispatcherName, r.CourierName, r.ReceivedBy].join(' ').toLowerCase().indexOf(q) !== -1;
+    const canAttach = can('dispatch.deliver');
+    const attachBtn = r => canAttach ? '<button class="btn sm primary" data-attach="' + esc(r.OrderID) + '">📷 Attach DR</button>' : '';
+    let rows, cols, empty;
+    if (tab === 'pending') {
+      rows = d.pending.filter(match);
+      empty = 'No pending dispatches. Everything stocked out has been delivered.';
+      cols = [
+        { label: 'Order', html: r => '<b class="mono">' + esc(r.OrderID) + '</b>' + (r.DRNo ? '<div class="small muted">DR ' + esc(r.DRNo) + '</div>' : '') },
+        { label: 'Client', key: 'ClientName' },
+        { label: 'Stage', html: r => '<span class="badge ' + (STATUS_CLS[r.Status] || '') + '">' + esc(r.StatusLabel) + '</span>' },
+        { label: 'Delivery', html: r => r.Unscheduled ? '<span class="badge warn">Not scheduled</span>' :
+          dt(r.DeliveryDate) + (r.DeliverySlot ? ' <span class="muted">' + esc(r.DeliverySlot) + '</span>' : '') +
+          (r.Overdue ? ' <span class="badge bad">' + (r.DaysLate || 1) + ' day' + (r.DaysLate === 1 ? '' : 's') + ' late</span>' : r.DueToday ? ' <span class="badge maroon">Today</span>' : '') +
+          (r.Rush ? ' <span class="badge warn" title="' + esc(r.RushReason) + '">Rush</span>' : ''), cls: 'nowrap' },
+        { label: 'Dispatcher', html: r => esc([r.DispatcherName, r.Vehicle].filter(Boolean).join(' · ')) || '<span class="muted">—</span>' },
+        { label: 'Waiting', html: r => r.DaysWaiting === null ? '—' : r.DaysWaiting + ' day' + (r.DaysWaiting === 1 ? '' : 's') + ' since prepared', r: true },
+      ];
+    } else if (tab === 'delivered') {
+      rows = d.delivered.filter(match);
+      empty = 'No deliveries between these dates.';
+      cols = [
+        { label: 'Order', html: r => '<b class="mono">' + esc(r.OrderID) + '</b><div class="small muted">' + esc([r.DRNo && 'DR ' + r.DRNo, r.SINo && 'SI ' + r.SINo].filter(Boolean).join(' · ')) + '</div>' },
+        { label: 'Client', key: 'ClientName' },
+        { label: 'Delivered', html: r => dt(r.DeliveredAt) + (r.OnTime === null ? '' : r.OnTime ? ' <span class="badge ok">On time</span>' :
+          ' <span class="badge bad">' + r.DaysLate + ' day' + (r.DaysLate === 1 ? '' : 's') + ' late</span>') +
+          (r.Rush ? ' <span class="badge warn" title="' + esc(r.RushReason) + '">Rush</span>' : ''), cls: 'nowrap' },
+        { label: 'Scheduled', html: r => dt(r.DeliveryDate), cls: 'nowrap m-hide' },
+        { label: 'By', html: r => esc(r.DeliveryType === '3rd Party' ? (r.CourierName || '3rd-party courier') : (r.DispatcherName || 'Our dispatcher')) },
+        { label: 'Received by', html: r => esc(r.ReceivedBy) || '<span class="muted">—</span>' },
+        { label: 'DR photo', html: r => r.HasDrProof ? '<span class="badge ok">Attached</span>' : '<span class="badge bad">Missing</span> ' + attachBtn(r) },
+      ];
+    } else {
+      rows = d.noProof.filter(match);
+      empty = 'Every delivered order has its signed DR photo.';
+      cols = [
+        { label: 'Order', html: r => '<b class="mono">' + esc(r.OrderID) + '</b>' + (r.DRNo ? '<div class="small muted">DR ' + esc(r.DRNo) + '</div>' : '') },
+        { label: 'Client', key: 'ClientName' },
+        { label: 'Delivered', html: r => dt(r.DeliveredAt), cls: 'nowrap' },
+        { label: 'Received by', html: r => esc(r.ReceivedBy) || '<span class="muted">—</span>' },
+        { label: '', html: r => attachBtn(r) },
+      ];
+    }
+    body.innerHTML = (tab === 'noproof' && rows.length ? '<div class="alert warn">Attaching the signed DR photo is recommended for every delivery: it is the proof the client received the goods.</div>' : '') +
+      tableHtml(cols, rows, { click: true, empty: empty });
+    bindRows(body, rows, r => openOrder(r.OrderID));
+    body.querySelectorAll('[data-attach]').forEach(b => b.onclick = e => { e.stopPropagation(); attachDrPhoto(b.dataset.attach, load); });
+  };
+  const load = async () => {
+    body.innerHTML = loadingHtml();
+    d = await call('dispatchHistory', { from: val(v, 'dh-from'), to: val(v, 'dh-to') });
+    render();
+  };
+  v.querySelector('#dh-from').onchange = load;
+  v.querySelector('#dh-to').onchange = load;
+  v.querySelector('#dh-export').onclick = () => {
+    if (!d) return;
+    const q = val(v, 'dh-q').toLowerCase();
+    const match = r => !q || [r.OrderID, r.ClientName, r.DRNo, r.SINo, r.DispatcherName, r.CourierName, r.ReceivedBy].join(' ').toLowerCase().indexOf(q) !== -1;
+    const late = r => r.Overdue ? (r.DaysLate || 1) + ' day(s) late' : r.DueToday ? 'Due today' : r.Unscheduled ? 'Not scheduled' : '';
+    const pending = d.pending.filter(match), done = d.delivered.filter(match), np = d.noProof.filter(match);
+    exportReport({
+      title: 'Dispatch History',
+      subtitle: 'Delivered ' + plainDate(val(v, 'dh-from')) + ' to ' + plainDate(val(v, 'dh-to')) + (q ? ' · search "' + q + '"' : '') +
+        ' · Pending ' + d.kpis.pending + ', late ' + d.kpis.overdue + ', delivered ' + d.kpis.delivered + (d.kpis.onTimePct === null ? '' : ', on time ' + d.kpis.onTimePct + '%'),
+      sheets: [
+        { name: 'Pending', head: ['Order', 'Client', 'Stage', 'Delivery date', 'Slot', 'Status', 'Rush reason', 'Dispatcher', 'Vehicle', 'DR No.', 'Days since prepared', 'Total'],
+          numeric: [10, 11], rows: pending.map(r => [r.OrderID, r.ClientName, r.StatusLabel, plainDate(r.DeliveryDate), r.DeliverySlot, late(r), r.RushReason,
+            r.DispatcherName, r.Vehicle, r.DRNo, r.DaysWaiting === null ? '' : r.DaysWaiting, num(r.Total)]) },
+        { name: 'Delivered', head: ['Order', 'DR No.', 'SI No.', 'Client', 'Scheduled', 'Delivered', 'On time', 'Delivered by', 'Received by', 'DR photo', 'Rush reason', 'Total'],
+          numeric: [11], totals: ['TOTAL', '', '', done.length + ' deliveries', '', '', '', '', '', '', '', done.reduce((s, r) => s + num(r.Total), 0)],
+          rows: done.map(r => [r.OrderID, r.DRNo, r.SINo, r.ClientName, plainDate(r.DeliveryDate), plainDate(r.DeliveredAt),
+            r.OnTime === null ? '' : r.OnTime ? 'On time' : r.DaysLate + ' day(s) late',
+            r.DeliveryType === '3rd Party' ? (r.CourierName || '3rd-party courier') : (r.DispatcherName || 'Our dispatcher'),
+            r.ReceivedBy, r.HasDrProof ? 'Attached' : 'MISSING', r.RushReason, num(r.Total)]) },
+        { name: 'No DR photo', head: ['Order', 'DR No.', 'Client', 'Delivered', 'Received by', 'Dispatcher / courier'],
+          rows: np.map(r => [r.OrderID, r.DRNo, r.ClientName, plainDate(r.DeliveredAt), r.ReceivedBy, r.CourierName || r.DispatcherName]) },
+      ],
+    });
+  };
+  v.querySelector('#dh-q').oninput = debounce(render, 200);
+  S.refresh = load;
+  await load();
+};
+
+/* ---------- Excel / Print reports (Reports.gs) ---------- */
+
+/** Button HTML for "Excel / Print". */
+function reportBtnHtml(id) { return '<button type="button" class="btn sm report-btn" id="' + id + '">📄 Excel / Print</button>'; }
+
+/** Builds the report on the server (spec from the page) and shows the download / print links. */
+async function exportReport(spec) {
+  const m = openModal({ title: 'Report: ' + spec.title, body: '<div class="report-wait">' + loadingHtml() + '<p class="small muted">Creating the report…</p></div>' });
+  try {
+    const r = await call('exportReport', spec);
+    showReportLinks(m, r);
+  } catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); }
+}
+function showReportLinks(m, r) {
+  m.setBody('<p>Your report is ready.</p><div class="report-links">' +
+    '<a class="btn primary" target="_blank" href="' + esc(r.xlsx) + '">⬇ Download Excel (.xlsx)</a>' +
+    '<a class="btn" target="_blank" href="' + esc(r.pdf) + '">🖨 Print (PDF, landscape A4)</a>' +
+    '<a class="btn ghost" target="_blank" href="' + esc(r.url) + '">Open in Google Sheets ↗</a></div>' +
+    '<p class="small muted">The printout repeats the header row on every page. A copy is saved in the Documents › Reports folder in Drive.</p>');
+  m.setActions([{ label: 'Close' }]);
+}
+const plainDate = x => x ? niceDate(String(x).slice(0, 10)) : '';
+
+/** Attach the signed DR photo to a delivered order (camera on phones). */
+function attachDrPhoto(orderId, after) {
+  openModal({
+    title: 'Signed DR photo — ' + orderId,
+    body: '<p>Take a clear photo of the DR signed by the client (or choose a PDF).</p>' +
+      field('Photo or PDF', '<input type="file" id="dr-file" accept="image/*,application/pdf" capture="environment" multiple>'),
+    actions: [{ label: 'Cancel' }, { label: 'Attach', cls: 'primary', onClick: async el => {
+      const files = el.querySelector('#dr-file').files;
+      if (!files.length) throw new Error('Take or choose the photo first.');
+      for (let i = 0; i < files.length; i++) await uploadFile(orderId, 'SIGNED_DOCS', files[i]);
+      toast('DR photo attached to ' + orderId + '.', 'ok');
+      if (after) after();
+    } }],
+  });
+}
+
+/* =====================================================================
+   DISPATCH TRACKER
+   ===================================================================== */
+
+VIEWS.dispatch = async function (v) {
+  v.innerHTML = '<div class="toolbar"><label class="row small">From ' + inputHtml('dt-from', S.boot.today, 'type="date" style="width:auto"') + '</label>' +
+    selectHtml('dt-days', [['7', '7 days'], ['14', '14 days'], ['30', '30 days']], '14', 'style="width:auto"') + '</div><div id="dt-body"></div>';
+  const body = v.querySelector('#dt-body');
+  const load = async () => {
+    body.innerHTML = loadingHtml();
+    const t = await call('dispatchTracker', { from: val(v, 'dt-from'), days: val(v, 'dt-days') });
+    body.innerHTML =
+      (t.overdue.length ? '<div class="card"><h2>Overdue <span class="muted">past delivery date, not delivered</span></h2><div id="dt-over"></div></div>' : '') +
+      '<div class="card"><h2>Awaiting schedule <span class="muted">stocked out, no delivery date yet</span></h2><div id="dt-wait"></div></div>' +
+      '<div class="days">' + t.days.map(day => {
+        const n = day.orders.length, cap = day.capacity || 1, pct = Math.min(100, Math.round(n / cap * 100));
+        return '<div class="day ' + (day.date === S.boot.today ? 'today' : '') + '"><h3><span>' + esc(day.label) + '</span><span class="muted">' + n + ' / ' + day.capacity + '</span></h3>' +
+          '<div class="bar ' + (pct >= 100 ? 'full' : pct >= 75 ? 'high' : '') + '"><i style="width:' + pct + '%"></i></div>' +
+          (n ? day.orders.map(o => '<div class="o" data-id="' + esc(o.OrderID) + '"><b>' + esc(o.ClientName) + '</b> <span class="muted">' + esc(o.DeliverySlot || '') + '</span><div class="small muted">' +
+            esc(o.OrderID) + ' · ' + esc(o.StatusLabel) + (o.DispatcherName ? ' · ' + esc(o.DispatcherName) : '') + '</div></div>').join('') : '<div class="small muted">Open</div>') +
+          '</div>';
+      }).join('') + '</div>';
+    const wait = body.querySelector('#dt-wait');
+    wait.innerHTML = tableHtml([
+      { label: 'Order', key: 'OrderID', cls: 'mono' }, { label: 'Client', key: 'ClientName' },
+      { label: 'Total', html: r => money(r.Total), r: true }, { label: 'Stocked out', html: r => niceDate(r.StockOutAt) },
+    ], t.awaiting, { click: true, empty: 'Nothing waiting for a schedule.' });
+    bindRows(wait, t.awaiting, r => openOrder(r.OrderID));
+    const over = body.querySelector('#dt-over');
+    if (over) {
+      over.innerHTML = tableHtml([
+        { label: 'Order', key: 'OrderID', cls: 'mono' }, { label: 'Client', key: 'ClientName' },
+        { label: 'Was due', html: r => niceDate(r.DeliveryDate) }, { label: 'Status', key: 'StatusLabel' },
+      ], t.overdue, { click: true });
+      bindRows(over, t.overdue, r => openOrder(r.OrderID));
+    }
+    body.querySelectorAll('.o[data-id]').forEach(x => x.onclick = () => openOrder(x.dataset.id));
+  };
+  v.querySelector('#dt-from').onchange = load;
+  v.querySelector('#dt-days').onchange = load;
+  S.refresh = load;
+  await load();
+};
+</script>

@@ -1,0 +1,545 @@
+<style>
+  /* ---------------- Barcode scanner (phone camera) ---------------- */
+  .scn-wrap { position: fixed; inset: 0; z-index: 150; background: rgba(0,0,0,.82); display: flex; align-items: flex-start; justify-content: center; padding: 24px 12px; overflow-y: auto; }
+  .scn { width: 100%; max-width: 520px; background: #111; color: #fff; border-radius: 14px; overflow: hidden; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  .scn-head { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--maroon); }
+  .scn-head b { flex: 1; font-family: Oswald, sans-serif; font-weight: 500; font-size: 18px; letter-spacing: .02em; }
+  .scn-head button { background: none; border: 0; color: #fff; font-size: 26px; line-height: 1; cursor: pointer; padding: 0 4px; }
+  .scn-cam { position: relative; background: #000; min-height: 220px; }
+  .scn-cam #scn-reader { width: 100%; }
+  .scn-cam #scn-reader video { width: 100% !important; max-height: 52vh; object-fit: cover; display: block; }
+  .scn-cam #scn-reader img { display: none; }   /* the library's built-in info icon */
+  .scn-msg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 18px; gap: 10px; font-size: 14px; line-height: 1.45; color: #eee; }
+  .scn-msg[hidden] { display: none; }
+  .scn-msg .small { font-size: 12.5px; color: #bbb; }
+  .scn-flash { position: absolute; inset: 0; pointer-events: none; border: 4px solid transparent; transition: border-color .15s; }
+  .scn-flash.ok { border-color: #fff; }
+  .scn-flash.bad { border-color: var(--maroon); }
+  .scn-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px 0; }
+  .scn-tools .btn { background: #222; color: #fff; border-color: #444; }
+  .scn-tools .btn:hover { border-color: #fff; }
+  .scn-tools .btn.on { background: #fff; color: #111; }
+  .scn-manual { display: flex; gap: 8px; padding: 10px 14px; }
+  .scn-manual input { flex: 1; background: #fff; color: #111; }
+  .scn-manual .btn { background: var(--maroon); color: #fff; border-color: var(--maroon); }
+  .scn-hint { padding: 0 14px 6px; font-size: 12.5px; color: #bbb; line-height: 1.4; }
+  .scn-feed { padding: 4px 14px 8px; display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow-y: auto; }
+  .scn-item { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border-radius: 8px; background: #1d1d1d; font-size: 13.5px; line-height: 1.35; }
+  .scn-item i { font-style: normal; font-weight: 700; width: 18px; flex-shrink: 0; text-align: center; }
+  .scn-item.ok i { color: #fff; }
+  .scn-item.bad { background: var(--maroon); }
+  .scn-item .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #bbb; }
+  .scn-item.bad .code { color: #f3d6d6; }
+  .scn-foot { display: flex; align-items: center; gap: 10px; padding: 10px 14px 14px; border-top: 1px solid #2a2a2a; }
+  .scn-foot span { flex: 1; font-size: 13px; color: #bbb; }
+  .scn-foot .btn { background: #fff; color: #111; border-color: #fff; font-weight: 600; }
+  @media (max-width: 600px) { .scn-wrap { padding: 0; } .scn { border-radius: 0; min-height: 100%; max-width: none; } }
+
+  /* scan hints inside forms */
+  .scan-btn { display: inline-flex; align-items: center; gap: 6px; }
+  .line.scan-hit, tr.scan-hit td { animation: scanHit 1.4s ease-out; }
+  @keyframes scanHit { 0% { background: var(--maroon-soft); } 100% { background: transparent; } }
+  .scan-count { display: inline-block; min-width: 54px; text-align: center; padding: 3px 8px; border-radius: 99px; font-weight: 600; font-size: 12.5px; background: #f1f1f1; color: #555; }
+  .scan-count.match { background: #111; color: #fff; }
+  .scan-count.short { background: #fff; color: var(--maroon); border: 1px solid var(--maroon); }
+  .scan-count.over { background: var(--maroon); color: #fff; }
+</style>
+
+<script>
+/* =====================================================================
+   ALIMENTARI — barcode scanner (phone camera, photo, or handheld scanner)
+
+   openScanner({ title, hint, continuous, onScan(code) -> {ok, text} | Promise, onClose(results) })
+   Live camera uses html5-qrcode (loaded on first use; uses the phone's native
+   BarcodeDetector when available). If the browser blocks the live camera,
+   "Take photo" opens the camera app instead, and the text box accepts typed
+   codes and USB / Bluetooth handheld scanners (they type the code + Enter).
+   ===================================================================== */
+
+const SCAN_LIB_URL = 'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js';
+let _scanLibPromise = null;
+
+function loadScanLib() {
+  if (window.Html5Qrcode) return Promise.resolve();
+  if (_scanLibPromise) return _scanLibPromise;
+  _scanLibPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = SCAN_LIB_URL;
+    s.onload = () => (window.Html5Qrcode ? resolve() : reject(new Error('Scanner library did not load.')));
+    s.onerror = () => { _scanLibPromise = null; reject(new Error('Could not download the scanner. Check the internet connection.')); };
+    document.head.appendChild(s);
+  });
+  return _scanLibPromise;
+}
+
+function scanFormats() {
+  const F = window.Html5QrcodeSupportedFormats;
+  if (!F) return undefined;
+  return ['EAN_13', 'EAN_8', 'UPC_A', 'UPC_E', 'CODE_128', 'CODE_39', 'CODE_93', 'ITF', 'CODABAR', 'QR_CODE', 'DATA_MATRIX']
+    .map(k => F[k]).filter(v => v !== undefined);
+}
+
+/* ---------- matching a scanned code to a product ---------- */
+
+/** Normalised forms of a code: upper case, no spaces; numeric codes also without leading zeros (UPC-A = EAN-13 with a leading 0). */
+function barcodeKeys(code) {
+  const c = String(code === undefined || code === null ? '' : code).trim().toUpperCase().replace(/\s+/g, '');
+  if (!c) return [];
+  const keys = [c];
+  if (/^\d+$/.test(c)) { const z = c.replace(/^0+/, ''); if (z && z !== c) keys.push(z); }
+  return keys;
+}
+
+/** The barcodes saved on a product (the Barcode cell may hold several, separated by commas). */
+function productBarcodes(p) {
+  const out = [];
+  String(p.Barcode === undefined || p.Barcode === null ? '' : p.Barcode).split(/[,;|\n]+/).forEach(b => barcodeKeys(b).forEach(k => out.push(k)));
+  return out;
+}
+
+/** Product for a scanned code: by barcode first, then by item code (SKU) or supplier code. */
+function findProductByCode(products, code) {
+  const keys = barcodeKeys(code);
+  if (!keys.length) return null;
+  const byBarcode = products.find(p => productBarcodes(p).some(b => keys.indexOf(b) !== -1));
+  if (byBarcode) return byBarcode;
+  const k = keys[0];
+  return products.find(p => [p.Code, p.SKU, p.SupplierCode].some(c => c && String(c).trim().toUpperCase() === k)) || null;
+}
+
+/* ---------- feedback ---------- */
+
+let _scanAudio = null;
+function scanBeep(ok) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(ok ? 60 : [80, 60, 80]);
+    _scanAudio = _scanAudio || new (window.AudioContext || window.webkitAudioContext)();
+    const o = _scanAudio.createOscillator(), g = _scanAudio.createGain();
+    o.type = 'square'; o.frequency.value = ok ? 1500 : 320;
+    g.gain.value = 0.06;
+    o.connect(g); g.connect(_scanAudio.destination);
+    o.start(); o.stop(_scanAudio.currentTime + (ok ? 0.09 : 0.25));
+  } catch (e) { /* sound not available */ }
+}
+
+/** False when the page's frame forbids the camera (Google Apps Script pages do since early 2026, whatever the phone allows). */
+function liveCameraAllowed() {
+  try {
+    const fp = document.permissionsPolicy || document.featurePolicy;
+    if (fp && typeof fp.allowsFeature === 'function') return fp.allowsFeature('camera');
+  } catch (e) { /* unknown: try the camera */ }
+  return true;
+}
+
+function photoModeHtml() {
+  return '<b>Scan by taking a photo</b>' +
+    '<div class="small">Google blocks the live camera inside Apps Script pages, so this uses your camera app: ' +
+    'take a close, sharp photo of the barcode and it is read automatically.</div>' +
+    '<label class="btn" style="cursor:pointer;background:var(--maroon);color:#fff;border-color:var(--maroon);font-size:16px;padding:12px 20px">' +
+    '📷 Take photo of barcode<input type="file" accept="image/*" capture="environment" data-photo hidden></label>';
+}
+
+/** Server call without the busy bar (used for background polling while scanning). */
+function callQuiet(name, payload) {
+  return new Promise((resolve, reject) => {
+    google.script.run
+      .withSuccessHandler(res => {
+        let r;
+        try { r = JSON.parse(res); } catch (e) { reject(new Error('Unexpected server response.')); return; }
+        if (r.ok) resolve(r.data); else reject(new Error(String(r.error || 'Server error')));
+      })
+      .withFailureHandler(err => reject(new Error(err && err.message ? err.message : String(err))))
+      .api(name, Object.assign({}, payload || {}, { __token: TOKEN }, S.viewAs ? { __viewAs: S.viewAs } : {}));
+  });
+}
+
+function liveLinkHtml(ready, preferPhoto) {
+  if (preferPhoto) {
+    return '<b>Scan the barcode</b>' +
+      '<div class="small">Take a close, sharp photo of the barcode, or use the live scanner (opens in a new tab).</div>' +
+      '<label class="btn" style="cursor:pointer;background:var(--maroon);color:#fff;border-color:var(--maroon);font-size:16px;padding:12px 20px">' +
+      '📷 Take photo of barcode<input type="file" accept="image/*" capture="environment" data-photo hidden></label>' +
+      '<button type="button" class="btn" data-open-live' + (ready ? '' : ' disabled') + ' style="background:#222;color:#fff;border-color:#555">📹 ' +
+      (ready ? 'Live scanner (new tab)' : 'Preparing live scanner…') + '</button>';
+  }
+  return '<b>Live camera scanner</b>' +
+    '<div class="small">Google blocks the camera inside this app, so the scanner opens in a <b>new tab</b>. ' +
+    'Scan there: every item is added here automatically. Come back to this tab when you are done.</div>' +
+    '<button type="button" class="btn" data-open-live' + (ready ? '' : ' disabled') +
+      ' style="background:var(--maroon);color:#fff;border-color:var(--maroon);font-size:16px;padding:12px 20px">📹 ' +
+      (ready ? 'Open live scanner' : 'Preparing…') + '</button>' +
+    '<label class="small" style="text-decoration:underline;cursor:pointer">or take a photo instead' +
+      '<input type="file" accept="image/*" capture="environment" data-photo hidden></label>';
+}
+
+function cameraErrorHtml(err) {
+  const m = String(err && err.message ? (err.name && err.name !== 'Error' ? err.name + ': ' : '') + err.message : err);
+  const photo = '<div class="small">You can still use <b>Take photo</b> below, or type the code / use a handheld scanner.</div>';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return '<b>Live camera is not available in this browser.</b>' +
+      '<div class="small">If you opened the link from Messenger, Viber or another chat app, open it in <b>Chrome</b> (Android) or <b>Safari</b> (iPhone) instead.</div>' + photo;
+  }
+  if (/NotAllowed|Permission|denied/i.test(m)) {
+    return '<b>Camera access was blocked.</b>' +
+      '<div class="small"><b>Android (Chrome):</b> tap the icon left of the address bar → Permissions → Camera → Allow, then tap Retry camera.<br>' +
+      '<b>iPhone (Safari):</b> tap <b>aA</b> in the address bar → Website Settings → Camera → Allow, then Retry camera.</div>' + photo;
+  }
+  if (/NotFound|not found|Overconstrained/i.test(m)) return '<b>No camera was found on this device.</b>' + photo;
+  if (/NotReadable|in use|Could not start/i.test(m)) {
+    return '<b>The camera is being used by another app.</b><div class="small">Close the other app (or other browser tab using the camera), then tap Retry camera.</div>' + photo;
+  }
+  return '<b>The camera could not start.</b><div class="small">' + esc(m.trim()) + '</div>' + photo;
+}
+
+/* ---------- the scanner window ---------- */
+
+function openScanner(opts) {
+  opts = opts || {};
+  const continuous = opts.continuous !== false;
+  const results = [];
+  const touch = matchMedia('(pointer: coarse)').matches;
+  const wrap = document.createElement('div');
+  wrap.className = 'scn-wrap';
+  wrap.innerHTML =
+    '<div class="scn" role="dialog" aria-modal="true">' +
+      '<div class="scn-head"><b></b><button type="button" data-x aria-label="Close">×</button></div>' +
+      '<div class="scn-cam"><div id="scn-reader"></div><div class="scn-flash"></div>' +
+        '<div class="scn-msg" data-msg>Starting camera…</div></div>' +
+      '<div class="scn-tools">' +
+        '<button type="button" class="btn sm" data-retry hidden>↻ Retry camera</button>' +
+        '<button type="button" class="btn sm" data-switch hidden>⇄ Switch camera</button>' +
+        '<button type="button" class="btn sm" data-torch hidden>🔦 Light</button>' +
+        '<label class="btn sm" style="cursor:pointer" data-photo-tool>📷 Take photo<input type="file" accept="image/*" capture="environment" data-photo hidden></label>' +
+      '</div>' +
+      '<form class="scn-manual" autocomplete="off"><input data-manual placeholder="Type code or use a handheld scanner" autocapitalize="off" autocorrect="off" spellcheck="false">' +
+        '<button class="btn sm" type="submit">Enter</button></form>' +
+      '<div class="scn-hint"></div>' +
+      '<div class="scn-feed" data-feed></div>' +
+      '<div class="scn-foot"><span data-count>Point the camera at a barcode.</span><button type="button" class="btn" data-done>Done</button></div>' +
+      '<div id="scn-file" hidden></div>' +
+    '</div>';
+  wrap.querySelector('.scn-head b').textContent = opts.title || 'Scan barcode';
+  wrap.querySelector('.scn-hint').textContent = opts.hint || '';
+  document.body.appendChild(wrap);
+
+  const q = s => wrap.querySelector(s);
+  const msg = q('[data-msg]'), feed = q('[data-feed]'), flash = q('.scn-flash'), count = q('[data-count]');
+  const manual = q('[data-manual]');
+  let cam = null, running = false, closed = false, busy = false;
+  let lastCode = '', lastAt = 0, cooldownUntil = 0;
+  let cameras = [], camIndex = -1, torchOn = false;
+
+  function bindPhotos() { wrap.querySelectorAll('[data-photo]').forEach(i => { i.onchange = onPhoto; }); }
+  const showMsg = html => { msg.innerHTML = html; msg.hidden = false; bindPhotos(); };
+
+  function addFeed(ok, text, code) {
+    const item = document.createElement('div');
+    item.className = 'scn-item ' + (ok ? 'ok' : 'bad');
+    item.innerHTML = '<i>' + (ok ? '✓' : '!') + '</i><div><div class="txt"></div><div class="code"></div></div>';
+    item.querySelector('.txt').textContent = text;
+    item.querySelector('.code').textContent = code;
+    feed.insertBefore(item, feed.firstChild);
+    while (feed.children.length > 8) feed.lastChild.remove();
+    flash.className = 'scn-flash ' + (ok ? 'ok' : 'bad');
+    setTimeout(() => { flash.className = 'scn-flash'; }, 450);
+  }
+
+  async function handle(code, source) {
+    code = String(code || '').trim();
+    if (!code || closed || busy) return;
+    const now = Date.now();
+    if (source === 'camera') {
+      if (now < cooldownUntil) return;                          // just scanned something
+      if (code === lastCode && now - lastAt < 2500) return;     // same label still in view
+    }
+    lastCode = code; lastAt = now; cooldownUntil = now + 1200;
+    busy = true;
+    let r;
+    try { r = (await opts.onScan(code)) || { ok: true, text: code }; }
+    catch (e) { r = { ok: false, text: e.message }; }
+    busy = false;
+    results.push({ code: code, ok: !!r.ok, text: r.text });
+    scanBeep(!!r.ok);
+    addFeed(!!r.ok, r.text || code, code);
+    const n = results.filter(x => x.ok).length;
+    count.textContent = n + ' scanned' + (results.length > n ? ' · ' + (results.length - n) + ' not matched' : '');
+    if (r.ok && !continuous) setTimeout(close, 500);
+    return r;
+  }
+
+  async function stopCam() {
+    if (cam && running) { try { await cam.stop(); } catch (e) { /* already stopped */ } }
+    running = false;
+    q('[data-torch]').hidden = true;
+  }
+
+  async function startCam() {
+    q('[data-retry]').hidden = true;
+    if (!liveCameraAllowed()) {   // blocked by the page, not the phone: use the scanner tab (photo as backup)
+      q('[data-photo-tool]').hidden = true;
+      if (!touch) manual.focus();
+      startLink();
+      return;
+    }
+    showMsg('Starting camera…');
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('getUserMedia unavailable');
+      await loadScanLib();
+      if (closed) return;
+      if (!cam) {
+        cam = new Html5Qrcode('scn-reader', { formatsToSupport: scanFormats(), verbose: false,
+          experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      }
+      const source = camIndex >= 0 && cameras[camIndex] ? cameras[camIndex].id : { facingMode: 'environment' };
+      await cam.start(source, {
+        fps: 12,
+        qrbox: (w, h) => ({ width: Math.max(160, Math.floor(w * 0.86)), height: Math.max(110, Math.floor(Math.min(h * 0.5, w * 0.55))) }),
+        disableFlip: true,
+      }, text => handle(text, 'camera'), () => { /* no code in this frame */ });
+      running = true;
+      if (closed) { stopCam(); return; }
+      msg.hidden = true;
+      // more than one camera: offer a switch (some phones open a wide-angle lens that can't focus up close)
+      if (!cameras.length) { try { cameras = await Html5Qrcode.getCameras(); } catch (e) { cameras = []; } }
+      q('[data-switch]').hidden = cameras.length < 2;
+      try {
+        const caps = cam.getRunningTrackCapabilities ? cam.getRunningTrackCapabilities() : {};
+        q('[data-torch]').hidden = !caps.torch;
+      } catch (e) { /* no torch info */ }
+    } catch (err) {
+      running = false;
+      showMsg(cameraErrorHtml(err));
+      q('[data-retry]').hidden = false;
+      if (!touch) manual.focus();
+    }
+  }
+
+  /* ---- live scanner tab (GitHub Pages) ---- */
+  let link = null, win = null, pollTimer = null, contig = 0, draining = false;
+  const seenN = {}, queue = [];
+
+  async function drain() {
+    if (draining) return;
+    draining = true;
+    while (queue.length && !closed) {
+      if (busy) { await new Promise(res => setTimeout(res, 120)); continue; }
+      const it = queue.shift();
+      const r = await handle(it.code, 'remote');
+      const to = it.reply || (win && !win.closed ? win : null);
+      if (to && r) { try { to.postMessage({ type: 'alimentari-result', sid: link.sid, n: it.n, ok: !!r.ok, text: r.text || it.code }, '*'); } catch (e) { /* tab gone */ } }
+    }
+    draining = false;
+  }
+  function receive(n, code, reply) {
+    n = Number(n);
+    if (!n || seenN[n] || !code) return;      // the same scan can arrive twice (tab message + server)
+    seenN[n] = true;
+    while (seenN[contig + 1]) contig++;
+    queue.push({ n: n, code: String(code), reply: reply });
+    drain();
+  }
+  async function poll() {
+    clearTimeout(pollTimer);
+    if (!link || closed) return;
+    try {
+      const r = await callQuiet('scanPoll', { sid: link.sid, after: contig });
+      if (!r.alive) { showMsg('<b>The scanning session ended.</b><div class="small">Tap Done, then Scan again to start a new one.</div>'); return; }
+      r.codes.forEach(c => receive(c.n, c.code, null));
+    } catch (e) { /* offline for a moment: try again */ }
+    if (!closed) pollTimer = setTimeout(poll, document.hidden ? 4000 : 1500);
+  }
+  const onVisible = () => { if (!document.hidden && link) poll(); };
+  const onMsg = e => {
+    const d = e.data;
+    if (!d || !link || d.sid !== link.sid) return;
+    if (d.type === 'alimentari-hello') {
+      try { e.source.postMessage({ type: 'alimentari-hello-ack', sid: link.sid, title: opts.title || '' }, '*'); } catch (x) { /* ignore */ }
+      count.textContent = 'Scanner tab linked ✓ Scans appear here.';
+    }
+    if (d.type === 'alimentari-scan') receive(d.n, d.code, e.source);
+  };
+  function scannerHref() {
+    const h = new URLSearchParams({ sid: link.sid, api: link.api, title: opts.title || 'Scan barcode', hint: opts.hint || '' });
+    return link.scannerUrl.split('#')[0] + '#' + h.toString();
+  }
+  function openTab() {
+    win = window.open(scannerHref(), 'alimentari-scan-' + link.sid);
+    if (win) {
+      count.textContent = 'Scanner opened in a new tab. Scans appear here.';
+    } else {   // pop-up blocked: a plain link still works (scans then arrive through the server)
+      const btn = msg.querySelector('[data-open-live]');
+      const a = document.createElement('a');
+      a.href = scannerHref(); a.target = '_blank'; a.className = 'btn';
+      a.style.cssText = 'background:var(--maroon);color:#fff;border-color:var(--maroon);font-size:16px;padding:12px 20px';
+      a.textContent = '📹 Tap here to open the scanner';
+      if (btn) btn.replaceWith(a);
+    }
+  }
+  async function startLink() {
+    showMsg(liveLinkHtml(false, opts.preferPhoto));
+    try { link = await callQuiet('startScan', {}); }
+    catch (e) {
+      showMsg(photoModeHtml());
+      count.textContent = 'Live scanner unavailable (' + e.message + '). Tap Take photo for each barcode.';
+      return;
+    }
+    if (closed) return;
+    showMsg(liveLinkHtml(true, opts.preferPhoto));
+    msg.querySelector('[data-open-live]').onclick = openTab;
+    window.addEventListener('message', onMsg);
+    document.addEventListener('visibilitychange', onVisible);
+    poll();
+  }
+
+  let closing = false;
+  async function close() {
+    if (closed || closing) return;
+    closing = true;
+    if (link) {   // collect anything still on its way from the scanner tab
+      try { await poll(); } catch (e) { /* ignore */ }
+      for (let i = 0; i < 50 && (queue.length || draining); i++) await new Promise(res => setTimeout(res, 100));
+      clearTimeout(pollTimer);
+      window.removeEventListener('message', onMsg);
+      document.removeEventListener('visibilitychange', onVisible);
+      try { if (win && !win.closed) win.close(); } catch (e) { /* ignore */ }
+    }
+    closed = true;
+    await stopCam();
+    try { if (cam) cam.clear(); } catch (e) { /* ignore */ }
+    wrap.remove();
+    document.removeEventListener('keydown', onKey);
+    if (opts.onClose) opts.onClose(results);
+  }
+
+  const onKey = e => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  q('[data-x]').onclick = close;
+  q('[data-done]').onclick = close;
+  q('[data-retry]').onclick = () => startCam();
+  q('[data-switch]').onclick = async () => {
+    if (!cameras.length) return;
+    await stopCam();
+    const cur = camIndex >= 0 ? camIndex : 0;
+    camIndex = (cur + 1) % cameras.length;
+    startCam();
+  };
+  q('[data-torch]').onclick = async () => {
+    try {
+      torchOn = !torchOn;
+      await cam.applyVideoConstraints({ advanced: [{ torch: torchOn }] });
+      q('[data-torch]').classList.toggle('on', torchOn);
+    } catch (e) { torchOn = false; toast('The light can\'t be turned on from the browser on this phone.', 'bad'); }
+  };
+  q('.scn-manual').onsubmit = e => {
+    e.preventDefault();
+    const v = manual.value;
+    manual.value = '';
+    handle(v, 'manual');
+  };
+  const onPhoto = async e => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    count.textContent = 'Reading photo…';
+    try {
+      await loadScanLib();
+      const reader = new Html5Qrcode('scn-file', { formatsToSupport: scanFormats(), verbose: false,
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      const text = await reader.scanFile(file, false);
+      try { reader.clear(); } catch (x) { /* ignore */ }
+      await handle(text, 'photo');
+    } catch (err) {
+      scanBeep(false);
+      addFeed(false, 'No barcode found in the photo. Hold the phone steady, fill the photo with the barcode, and avoid glare.', '');
+      count.textContent = results.filter(x => x.ok).length + ' scanned';
+    }
+  };
+  bindPhotos();
+
+  if (!touch) manual.focus();   // computers: a handheld scanner types straight in
+  startCam();
+  return { close: close, results: results };
+}
+
+/* ---------- product picker: full-screen search, big rows (phones) ---------- */
+
+/**
+ * pickProduct({ title, subtitle, products, onPick(product) }) — search by name, SKU, brand, category or barcode.
+ * Resolves with the chosen product, or null when closed.
+ */
+function pickProduct(opts) {
+  return new Promise(resolve => {
+    const all = (opts.products || []).slice().sort((a, b) => String(a.Name).localeCompare(String(b.Name)));
+    const hay = all.map(p => [p.Name, p.SKU, p.Code, p.Brand, p.Category, p.Subcategory, p.PackSize, p.Barcode, p.SupplierCode].join(' ').toLowerCase());
+    const wrap = document.createElement('div');
+    wrap.className = 'pick-wrap';
+    wrap.innerHTML = '<div class="pick" role="dialog" aria-modal="true">' +
+      '<div class="pick-head"><b></b><button type="button" data-x aria-label="Close">×</button></div>' +
+      (opts.subtitle ? '<div class="pick-sub">' + opts.subtitle + '</div>' : '') +
+      '<div class="pick-search"><input type="search" placeholder="Search product name, SKU, brand…" autocomplete="off" autocapitalize="off" spellcheck="false">' +
+        (opts.allowNew ? '<button type="button" class="btn primary pick-new">+ Not in the list? Add as new product</button>' : '') + '</div>' +
+      '<div class="pick-list"></div></div>';
+    wrap.querySelector('.pick-head b').textContent = opts.title || 'Choose product';
+    document.body.appendChild(wrap);
+    const input = wrap.querySelector('input'), list = wrap.querySelector('.pick-list');
+    const LIMIT = 80;
+    let shown = [];
+    const render = () => {
+      const words = input.value.toLowerCase().split(/\s+/).filter(String);
+      shown = [];
+      for (let i = 0; i < all.length && shown.length < LIMIT; i++) {
+        if (words.every(w => hay[i].indexOf(w) !== -1)) shown.push(all[i]);
+      }
+      const total = words.length ? all.filter((p, i) => words.every(w => hay[i].indexOf(w) !== -1)).length : all.length;
+      list.innerHTML = shown.length ? shown.map((p, i) => {
+        const code = isInternalKey(p.SKU) ? '' : p.SKU;
+        const bcs = String(p.Barcode || '').split(/[,;|]+/).map(x => x.trim()).filter(String);
+        return '<button type="button" class="pick-item" data-i="' + i + '"><div class="n">' + esc(p.Name) + '</div><div class="m">' +
+          [code, p.Brand, p.Category].filter(Boolean).map(esc).join(' · ') +
+          (bcs.length ? ' ' + bcs.map(b => '<span class="bc">' + esc(b) + '</span>').join('') : '') +
+          (p.Active === false ? ' · <b>Inactive</b>' : '') + '</div></button>';
+      }).join('') + (total > shown.length ? '<div class="pick-empty">Showing ' + shown.length + ' of ' + total + '. Type more to narrow down.</div>' : '')
+        : '<div class="pick-empty">No product matches “' + esc(input.value) + '”.</div>';
+    };
+    const done = p => { wrap.remove(); document.removeEventListener('keydown', onKey); resolve(p || null); };
+    const onKey = e => { if (e.key === 'Escape') done(null); };
+    document.addEventListener('keydown', onKey);
+    wrap.querySelector('[data-x]').onclick = () => done(null);
+    wrap.addEventListener('click', e => { if (e.target === wrap) done(null); });
+    list.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (b) done(shown[Number(b.dataset.i)]); });
+    const nb = wrap.querySelector('.pick-new');
+    if (nb) nb.onclick = () => done({ __new: true, name: input.value.trim() });
+    input.oninput = render;
+    input.addEventListener('keydown', e => { if (e.key === 'Enter' && shown.length === 1) done(shown[0]); });
+    render();
+    setTimeout(() => input.focus(), 50);
+  });
+}
+
+/**
+ * New product from a scanned barcode: opens the Add product form with the barcode filled in.
+ * Resolves with the saved product, or null if cancelled. Needs the master.edit permission.
+ */
+function newProductFromBarcode(code, name) {
+  return new Promise(resolve => {
+    productForm(null, { prefill: { Barcode: code, Name: name || '' }, onSaved: p => resolve(p || null), onCancel: () => resolve(null) });
+  });
+}
+function canAddProduct() { return can('master.edit'); }
+
+/** Picker button HTML: shows the chosen product's name; data-sku holds its key. */
+function pickBtnHtml(cls, product) {
+  return '<button type="button" class="pick-btn ' + (cls || '') + (product ? '' : ' empty') + '" data-sku="' + esc(product ? product.SKU : '') + '"><span>' +
+    esc(product ? product.Name : 'Select product…') + '</span></button>';
+}
+function setPickBtn(btn, product) {
+  btn.dataset.sku = product ? product.SKU : '';
+  btn.classList.toggle('empty', !product);
+  btn.querySelector('span').textContent = product ? product.Name : 'Select product…';
+}
+
+/** Scanner button HTML (same look as other small buttons). */
+function scanBtnHtml(id, label) {
+  return '<button class="btn sm scan-btn" type="button" id="' + id + '">📷 ' + esc(label || 'Scan barcode') + '</button>';
+}
+</script>

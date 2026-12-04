@@ -1,0 +1,14 @@
+# Dependencies (reinstall with: npm install)
+node_modules/
+
+# Local backups made while editing (not needed in version control)
+_backup*/
+
+# clasp login (personal Google credentials) - never commit
+.clasprc.json
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/

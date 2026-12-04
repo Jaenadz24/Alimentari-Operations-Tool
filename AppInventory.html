@@ -1,0 +1,2090 @@
+<script>
+/* =====================================================================
+   ALIMENTARI — inventory screens and master data
+   ===================================================================== */
+
+/* ---------------- Incoming Stocks & Stock In ---------------- */
+
+VIEWS.receiving = async function (v) {
+  if (can('receiving.record')) topAction('Record incoming stock', () => newReceivingForm());
+  v.innerHTML = '<div class="toolbar">' +
+    selectHtml('r-status', [['', 'All deliveries'], ['FOR CHECKING', 'For checking (not yet stocked in)'], ['STOCKED IN', 'Stocked in']], '') +
+    reportBtnHtml('r-export') + '</div><div id="r-list"></div>';
+  const list = v.querySelector('#r-list');
+  let rows = [];
+  v.querySelector('#r-export').onclick = () => exportReport({
+    title: 'Incoming Stocks',
+    subtitle: val(v, 'r-status') ? 'Status: ' + val(v, 'r-status') : 'All deliveries',
+    sheets: [{ name: 'Deliveries', head: ['Receiving', 'Date', 'Supplier', 'Supplier ref.', 'Lines', 'Qty received', 'Damaged', 'Status', 'Recorded by', 'Checked by', 'Location', 'Notes'],
+      numeric: [4, 5, 6], totals: ['TOTAL', '', rows.length + ' deliveries', '', rows.reduce((s, r) => s + num(r.lines), 0), rows.reduce((s, r) => s + num(r.qty), 0), rows.reduce((s, r) => s + num(r.damaged), 0)],
+      rows: rows.map(r => [r.ReceivingID, plainDate(r.Date), r.Supplier, r.SupplierRef, num(r.lines), num(r.qty), num(r.damaged), r.Status, r.RecordedBy, r.CheckedBy, r.Location, r.Notes]) }],
+  });
+  const load = async () => {
+    list.innerHTML = loadingHtml();
+    rows = await call('listReceiving', { status: val(v, 'r-status') });
+    list.innerHTML = tableHtml([
+      { label: 'Receiving', html: r => '<b class="mono">' + esc(r.ReceivingID) + '</b><div class="small muted">' + niceDate(r.Date) + '</div>' },
+      { label: 'Supplier', html: r => esc(r.Supplier) + (r.SupplierRef ? '<div class="small muted">Ref ' + esc(r.SupplierRef) + '</div>' : '') },
+      { label: 'Lines', html: r => r.lines, r: true },
+      { label: 'Qty received', html: r => qty(r.qty), r: true },
+      { label: 'Damaged', html: r => r.damaged ? '<span class="badge bad">' + qty(r.damaged) + '</span>' : '0', r: true },
+      { label: 'Status', html: r => '<span class="badge ' + (r.Status === 'STOCKED IN' ? 'ok' : 'warn') + '">' + esc(r.Status) + '</span>' },
+      { label: 'Recorded by', html: r => '<span class="small">' + esc(r.RecordedBy) + '</span>' },
+    ], rows, { click: true, empty: 'No incoming stock recorded yet.' });
+    bindRows(list, rows, r => openReceiving(r.ReceivingID));
+  };
+  v.querySelector('#r-status').onchange = load;
+  S.refresh = load;
+  await load();
+};
+
+async function newReceivingForm() {
+  const m = openModal({ title: 'Record incoming stock', wide: true, body: loadingHtml() });
+  let products, choices, allProducts;
+  try {
+    [products, choices] = await Promise.all([getMaster('products', true), call('receivingChoices')]);
+    allProducts = products;
+    products = products.filter(p => p.Active);
+  } catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); return; }
+  const prodOptions = '<option value="">Select product…</option>' + productOptionsHtml(products, p => esc(p.Name) + (isInternalKey(p.SKU) ? '' : ' (' + esc(p.SKU) + ')'));
+  const lineHtml = () => '<div class="line">' +
+    '<div class="field wide"><span>Product</span>' + pickBtnHtml('l-pick') + '<input type="hidden" class="l-sku" value=""></div>' +
+    '<label class="field"><span>LOT no.</span><input class="l-lot"></label>' +
+    '<label class="field"><span>Exp. / BB date</span><input type="date" class="l-bb"></label>' +
+    '<label class="field"><span>Qty received</span><input type="number" min="0" step="any" class="l-qty"></label>' +
+    '<label class="field wide"><span>Remarks</span><input class="l-rem"></label>' +
+    '<button class="icon-btn l-del" type="button" title="Remove line">×</button></div>';
+  m.setBody(
+    '<div class="alert info">Record every item individually: one line per <b>LOT number and BB date</b>, with the full quantity received. ' +
+      'Damaged items are reported by the checker during <b>Stock In</b>, not here.</div>' +
+    '<div class="form-grid">' +
+      field('Date received', inputHtml('rc-date', S.boot.today, 'type="date"')) +
+      // Dropdowns; "+ New…" lets you type one, and it is saved to the Suppliers / Locations tab automatically
+      '<div class="field"><span>Supplier</span>' +
+        pickerHtml('rc-sup', choices.suppliers, '', '+ New supplier…', 'Type the new supplier name', 'Select supplier…') + '</div>' +
+      field('Supplier DR / invoice no.', inputHtml('rc-ref', '')) +
+      '<div class="field"><span>Storage location</span>' +
+        pickerHtml('rc-loc', choices.locations, '', '+ New location…', 'e.g., Chiller 1, Rack B', 'Select location…') + '</div>' +
+    '</div>' +
+    '<div class="lines-ed receiving" id="rc-lines">' + lineHtml() + '</div>' +
+    '<div class="row"><button class="btn sm" id="rc-add" type="button">+ Add lot</button>' + scanBtnHtml('rc-scan', 'Scan barcodes') + '</div>' +
+    field('Notes', '<textarea id="rc-notes"></textarea>'));
+  const el = m.el;
+  const linesEl = el.querySelector('#rc-lines');
+  bindPicker(el, 'rc-sup');
+  bindPicker(el, 'rc-loc');
+  el.querySelector('#rc-add').onclick = () => linesEl.insertAdjacentHTML('beforeend', lineHtml());
+  // Barcode scanning: each scan adds 1 to that product's line. A line keeps counting until its LOT no. is typed;
+  // after that, the next scan of the same product starts a new line (next lot).
+  const addScanned = (code, times) => {
+    const p = findProductByCode(allProducts, code);
+    if (!p) return null;
+    if (!p.Active) return { ok: false, text: p.Name + ' is inactive and cannot be received. Ask the Admin.' };
+    const lines = Array.from(linesEl.querySelectorAll('.line'));
+    let line = lines.filter(l => l.querySelector('.l-sku').value === String(p.SKU) && !l.querySelector('.l-lot').value.trim()).pop() ||
+      lines.find(l => !l.querySelector('.l-sku').value);
+    if (!line) { linesEl.insertAdjacentHTML('beforeend', lineHtml()); line = linesEl.lastElementChild; }
+    line.querySelector('.l-sku').value = String(p.SKU);
+    setPickBtn(line.querySelector('.l-pick'), p);
+    const q = line.querySelector('.l-qty');
+    q.value = num(q.value) + (times || 1);
+    line.classList.remove('scan-hit'); void line.offsetWidth; line.classList.add('scan-hit');
+    return { ok: true, text: p.Name + ' — qty ' + q.value };
+  };
+  const unknown = {};
+  el.querySelector('#rc-scan').onclick = () => openScanner({
+    title: 'Scan incoming stock',
+    hint: 'Scan every piece: each scan adds 1. Scan one LOT at a time, then type its LOT no. and BB date on the form.',
+    onScan: code => addScanned(code) || (unknown[code] = (unknown[code] || 0) + 1, {
+      ok: false, text: 'Unknown barcode. ' + (canLinkBarcode() ? 'You can link it to a product when you tap Done.' : 'Ask the Admin to add it to the product.'),
+    }),
+    onClose: () => {
+      const codes = Object.keys(unknown);
+      const focusLot = () => {
+        const open = Array.from(linesEl.querySelectorAll('.line')).find(l => l.querySelector('.l-sku').value && !l.querySelector('.l-lot').value.trim());
+        if (open) { open.scrollIntoView({ block: 'center' }); open.querySelector('.l-lot').focus(); }
+      };
+      if (!codes.length || !canLinkBarcode()) { focusLot(); return; }
+      linkBarcodesForm(codes, allProducts, (code, prod) => {
+        if (prod && allProducts.indexOf(prod) === -1) allProducts.push(prod);
+        if (prod && prod.Active && products.indexOf(prod) === -1) products.push(prod);
+        addScanned(code, unknown[code]);
+      }, () => {
+        codes.forEach(c => delete unknown[c]);
+        focusLot();
+      }, { allowNew: true });
+    },
+  });
+  linesEl.addEventListener('click', async e => {
+    if (e.target.classList.contains('l-del') && linesEl.querySelectorAll('.line').length > 1) { e.target.closest('.line').remove(); return; }
+    const pb = e.target.closest('.l-pick');
+    if (pb) {
+      const prod = await pickProduct({ title: 'Choose product', products: products });
+      if (!prod) return;
+      const line = pb.closest('.line');
+      line.querySelector('.l-sku').value = String(prod.SKU);
+      setPickBtn(pb, prod);
+    }
+  });
+  m.setActions([{ label: 'Cancel' }, { label: 'Save — send for checking', cls: 'primary', onClick: async () => {
+    const lines = [];
+    linesEl.querySelectorAll('.line').forEach(l => {
+      const sku = l.querySelector('.l-sku').value;
+      if (!sku) return;
+      lines.push({
+        sku: sku, lotNo: l.querySelector('.l-lot').value, bbDate: l.querySelector('.l-bb').value,
+        qtyReceived: l.querySelector('.l-qty').value, remarks: l.querySelector('.l-rem').value,
+      });
+    });
+    const supplier = pickerValue(el, 'rc-sup');
+    if (!supplier) throw new Error(val(el, 'rc-sup') === '__new' ? 'Type the new supplier name.' : 'Select the supplier.');
+    const payload = {
+      date: val(el, 'rc-date'), supplier: supplier, supplierRef: val(el, 'rc-ref'),
+      location: pickerValue(el, 'rc-loc'), notes: val(el, 'rc-notes'), lines: lines,
+    };
+    const save = async () => {
+      const r = await call('createReceiving', payload);
+      toast(r.receivingId + ' recorded. The checker can now check it, report any damage, and stock it in.', 'ok');
+      if (S.refresh) S.refresh();
+    };
+    // expiry checks first: show warnings and let the user go back or save anyway
+    const chk = await call('checkReceiving', { lines: lines });
+    if (!chk.warnings.length) { await save(); return; }
+    const icon = { bad: '⛔', warn: '⚠', info: 'ℹ' };
+    openModal({
+      title: 'Check the expiry dates',
+      body: '<p>Please check these before saving:</p>' + chk.warnings.map(w =>
+        '<div class="alert ' + (w.level === 'bad' ? 'bad' : w.level === 'warn' ? 'warn' : 'info') + '">' + icon[w.level] + ' ' + esc(w.text) + '</div>').join(''),
+      actions: [{ label: 'Go back and fix' }, { label: 'Save anyway', cls: chk.warnings.some(w => w.level === 'bad') ? 'danger' : 'primary', onClick: async () => {
+        await save(); m.close();
+      } }],
+    });
+    return false;   // keep the form open behind the warnings
+  } }]);
+}
+
+async function openReceiving(id) {
+  const m = openModal({ title: 'Incoming stock ' + id, wide: true, body: loadingHtml() });
+  let d;
+  try { d = await call('getReceiving', { receivingId: id }); }
+  catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); return; }
+  const r = d.receiving;
+  const editable = r.Status === 'FOR CHECKING' && can('receiving.stockin');
+  let locations = [], products = [];
+  if (editable) {
+    try { locations = (await call('receivingChoices')).locations; } catch (e) { /* type it instead */ }
+    try { products = await getMaster('products'); } catch (e) { /* scanning unavailable */ }
+  }
+  const scanned = {};       // LineNo -> pieces scanned
+  const notOnDelivery = {}; // product name / code -> times scanned
+  let scanUsed = false;
+  const head = '<div class="kv">' +
+    '<div><span>Status</span><b><span class="badge ' + (r.Status === 'STOCKED IN' ? 'ok' : 'warn') + '">' + esc(r.Status) + '</span></b></div>' +
+    '<div><span>Date</span><b>' + niceDate(r.Date) + '</b></div>' +
+    '<div><span>Supplier</span><b>' + esc(r.Supplier) + '</b></div>' +
+    '<div><span>Supplier ref</span><b>' + (esc(r.SupplierRef) || '—') + '</b></div>' +
+    '<div><span>Recorded by</span><b class="small">' + esc(r.RecordedBy) + '</b></div>' +
+    '<div><span>Checked by</span><b class="small">' + (esc(r.CheckedBy) || '—') + (r.CheckedAt ? '<div class="muted">' + niceDate(r.CheckedAt) + '</div>' : '') + '</b></div>' +
+    '</div>' + (r.Notes ? '<div class="small" style="margin-top:8px"><b>Notes:</b> ' + esc(r.Notes) + '</div>' : '');
+  const cols = [
+    { label: '#', key: 'LineNo' },
+    { label: 'Product', html: l => esc(l.ProductName) + '<div class="small muted">' + skuText(l.SKU) + '</div>' },
+    { label: 'LOT', key: 'LotNo', cls: 'mono' },
+    { label: 'BB date', html: l => niceDate(l.BBDate), cls: 'nowrap' },
+    { label: 'Received', html: l => qty(l.QtyReceived), r: true },
+  ];
+  if (editable) {
+    cols.push({ label: 'Scanned', html: l => '<span class="scan-count" data-scan="' + l.LineNo + '">— / ' + qty(l.QtyReceived) + '</span>' });
+    cols.push({ label: 'Good', html: l => '<input type="number" min="0" step="any" data-good="' + l.LineNo + '" value="' + num(l.QtyGood) + '">' });
+    cols.push({ label: 'Damaged', html: l => '<input type="number" min="0" step="any" data-dmg="' + l.LineNo + '" value="' + num(l.QtyDamaged) + '">' });
+    cols.push({ label: 'Remarks', html: l => '<input data-rem="' + l.LineNo + '" value="' + esc(l.Remarks) + '">' });
+  } else {
+    cols.push({ label: 'Good', html: l => qty(l.QtyGood), r: true });
+    cols.push({ label: 'Damaged', html: l => num(l.QtyDamaged) ? '<span class="badge bad">' + qty(l.QtyDamaged) + '</span>' : '0', r: true });
+    cols.push({ label: 'Remarks', key: 'Remarks' });
+  }
+  cols.push({ label: 'Damage photos', html: l => {
+    const links = photoLinks(l.PhotoUrls);
+    const saved = links ? '<div class="small"><span class="badge ok">Saved</span> ' + links + '</div>' : (editable ? '' : '—');
+    return saved + (editable ? '<div class="small muted" style="margin-top:6px">' + (links ? 'Add more:' : 'Add photos:') + '</div>' +
+      '<input type="file" data-photo="' + l.LineNo + '" accept="image/*,application/pdf" multiple style="min-width:170px">' : '');
+  } });
+  m.setBody(head + '<hr class="sep">' +
+    (editable ? '<div class="alert info"><b>Stock In:</b> check each product. Goods should be in good condition. Report any damaged items here: enter the damaged quantity, describe the damage in Remarks and add photos. Damaged goods are kept in the set-aside list, not in sellable stock.</div>' +
+      '<div class="row" style="margin-bottom:10px">' + scanBtnHtml('si-scan', 'Scan to check items') +
+      '<span class="small muted">Scan each piece. The Scanned column shows the count against the quantity received.</span></div>' : '') +
+    tableHtml(cols, d.lines) +
+    (editable ? '<div class="form-grid" style="margin-top:14px">' +
+      '<div class="field"><span>Storage location</span>' +
+        pickerHtml('si-loc', locations, r.Location || '', '+ New location…', 'e.g., Chiller 1, Rack B', 'Select location…') + '</div>' +
+      field('Checking notes', inputHtml('si-notes', '')) + '</div>' +
+      checkHtml('si-ok', 'I checked these goods, verified their condition, and prepared them for storage.') : ''));
+  if (editable) {
+    bindPicker(m.el, 'si-loc');
+    const paintScan = l => {
+      const n = scanned[l.LineNo] || 0, rec = num(l.QtyReceived);
+      const b = m.el.querySelector('[data-scan="' + l.LineNo + '"]');
+      if (!b) return;
+      b.textContent = qty(n) + ' / ' + qty(rec);
+      b.className = 'scan-count ' + (n === rec ? 'match' : n > rec ? 'over' : 'short');
+      const tr = b.closest('tr');
+      if (tr) { tr.classList.remove('scan-hit'); void tr.offsetWidth; tr.classList.add('scan-hit'); }
+    };
+    const checkScan = code => {
+      const p = findProductByCode(products, code);
+      if (!p) return null;
+      const ls = d.lines.filter(l => String(l.SKU) === String(p.SKU));
+      if (!ls.length) {
+        notOnDelivery[p.Name] = (notOnDelivery[p.Name] || 0) + 1;
+        return { ok: false, text: p.Name + ' is NOT on this delivery.' };
+      }
+      // the same product in several lots: fill the lines in order (a barcode doesn't say which lot it is)
+      const l = ls.find(x => (scanned[x.LineNo] || 0) < num(x.QtyReceived)) || ls[ls.length - 1];
+      scanned[l.LineNo] = (scanned[l.LineNo] || 0) + 1;
+      paintScan(l);
+      const n = scanned[l.LineNo], rec = num(l.QtyReceived);
+      return { ok: n <= rec, text: p.Name + (ls.length > 1 ? ' · LOT ' + l.LotNo : '') + ' — ' + qty(n) + ' of ' + qty(rec) +
+        (n > rec ? ' (MORE than received)' : n === rec ? ' · complete' : '') };
+    };
+    const unknown = {};
+    m.el.querySelector('#si-scan').onclick = () => {
+      if (!scanUsed) { scanUsed = true; d.lines.forEach(paintScan); }
+      openScanner({
+        title: 'Check ' + r.ReceivingID,
+        hint: 'Scan each piece of this delivery. Items not on the delivery, or more than received, are flagged.',
+        onScan: code => checkScan(code) || (unknown[code] = (unknown[code] || 0) + 1, {
+          ok: false, text: 'Unknown barcode. ' + (canLinkBarcode() ? 'You can link it to a product when you tap Done.' : 'It is not saved on any product.'),
+        }),
+        onClose: () => {
+          const codes = Object.keys(unknown);
+          if (!codes.length || !canLinkBarcode()) return;
+          linkBarcodesForm(codes, products, code => { for (let i = 0; i < unknown[code]; i++) checkScan(code); },
+            () => codes.forEach(c => delete unknown[c]));
+        },
+      });
+    };
+    const scanSummary = () => {
+      const off = d.lines.filter(l => (scanned[l.LineNo] || 0) !== num(l.QtyReceived))
+        .map(l => 'Line ' + l.LineNo + ' ' + l.ProductName + ': scanned ' + qty(scanned[l.LineNo] || 0) + ' of ' + qty(l.QtyReceived));
+      const extra = Object.keys(notOnDelivery).map(k => k + ' (' + notOnDelivery[k] + ' scanned, not on this delivery)');
+      return { off: off, extra: extra, text: 'Barcode check: ' + (off.length || extra.length ? off.concat(extra).join('; ') : 'all ' + d.lines.length + ' lines matched') };
+    };
+    // Entering a damaged quantity lowers the good quantity to match (good + damaged = received).
+    m.el.querySelectorAll('input[data-dmg]').forEach(inp => inp.oninput = () => {
+      const l = d.lines.find(x => String(x.LineNo) === inp.dataset.dmg);
+      const good = m.el.querySelector('[data-good="' + inp.dataset.dmg + '"]');
+      if (l && good) good.value = Math.max(0, num(l.QtyReceived) - num(inp.value));
+    });
+    const doStockIn = async el => {
+      const lines = d.lines.map(l => ({
+        lineNo: l.LineNo,
+        qtyGood: el.querySelector('[data-good="' + l.LineNo + '"]').value,
+        qtyDamaged: el.querySelector('[data-dmg="' + l.LineNo + '"]').value,
+        remarks: el.querySelector('[data-rem="' + l.LineNo + '"]').value,
+      }));
+      for (const l of d.lines) {
+        const input = el.querySelector('[data-photo="' + l.LineNo + '"]');
+        if (input.files.length) {
+          await uploadDamagePhotos({ kind: 'receivingLine', receivingId: r.ReceivingID, lineNo: l.LineNo }, input.files);
+          input.value = '';   // uploaded: a retry won't send them twice
+        }
+      }
+      const notes = [val(el, 'si-notes'), scanUsed ? scanSummary().text : ''].filter(String).join(' | ');
+      await call('stockIn', { receivingId: r.ReceivingID, location: pickerValue(el, 'si-loc'), notes: notes, lines: lines });
+      toast(r.ReceivingID + ' stocked in.', 'ok');
+      S.cache.stock = null;
+      if (S.refresh) S.refresh();
+    };
+    m.setActions([{ label: 'Close' }, { label: 'Confirm stock in', cls: 'primary', onClick: async el => {
+      if (!val(el, 'si-ok')) throw new Error('Tick the confirmation box after checking the goods.');
+      const sum = scanUsed ? scanSummary() : null;
+      if (sum && (sum.off.length || sum.extra.length)) {
+        // scanned counts don't match: show the differences before stocking in
+        openModal({
+          title: 'Scanned counts don\'t match',
+          body: '<p>The barcode check found differences:</p>' + sum.off.concat(sum.extra).map(t => '<div class="alert warn">' + esc(t) + '</div>').join('') +
+            '<p class="small muted">Go back to scan again or correct the Good / Damaged quantities. If you stock in anyway, these differences are saved in the checking notes.</p>',
+          actions: [{ label: 'Go back' }, { label: 'Stock in anyway', cls: 'primary', onClick: async () => { await doStockIn(m.el); m.close(); } }],
+        });
+        return false;
+      }
+      await doStockIn(el);
+    } }]);
+  }
+}
+
+/* ---------------- barcode linking ---------------- */
+
+function canLinkBarcode() { return can('product.code') || can('master.edit'); }
+
+/**
+ * Scanned barcodes that matched no product: pick the product for each and save the barcode to it.
+ * onLinked(code, product) runs for each saved code; onDone() when the window closes.
+ */
+function linkBarcodesForm(codes, products, onLinked, onDone, opts) {
+  opts = opts || {};   // { allowNew: true } offers "Add as new product" for barcodes of items not in the system
+  const active = products.filter(p => p.Active);
+  const chosen = {};   // index -> product
+  let finished = false;
+  const done = () => { if (!finished) { finished = true; if (onDone) onDone(); } };
+  const m = openModal({
+    title: 'Link scanned barcodes',
+    body: '<div class="alert info">These barcodes are not saved on any product yet. Tap <b>Select product</b> for each one; ' +
+      'from now on it is recognised on every scan.</div>' +
+      codes.map((c, i) => '<div class="link-row" data-row="' + i + '"><span class="mono">' + esc(c) + '</span>' +
+        pickBtnHtml('', null).replace('class="pick-btn', 'data-link="' + i + '" class="pick-btn') + '</div>').join(''),
+    actions: [{ label: 'Skip all', onClick: async () => { done(); } }, { label: 'Save barcodes', cls: 'primary', onClick: async el => {
+      const errors = [];
+      let saved = 0;
+      for (let i = 0; i < codes.length; i++) {
+        const row = el.querySelector('[data-row="' + i + '"]');
+        if (!row || !chosen[i]) continue;
+        try {
+          const prod = await saveBarcodeLink(chosen[i], codes[i], products);
+          row.remove();
+          if (onLinked) onLinked(codes[i], prod);
+          saved++;
+        } catch (e) { errors.push(codes[i] + ': ' + e.message); }
+      }
+      if (!saved && !errors.length) throw new Error('Select a product for at least one barcode, or tap Skip all.');
+      if (saved) toast(saved + ' barcode' + (saved > 1 ? 's' : '') + ' linked.', 'ok');
+      if (errors.length) { toast(errors.join(' '), 'bad'); return false; }
+      done();
+    } }],
+  });
+  m.el.addEventListener('click', async e => {
+    const b = e.target.closest('[data-link]');
+    if (!b) return;
+    const i = Number(b.dataset.link);
+    const prod = await pickProduct({ title: 'Which product is this?', subtitle: 'Barcode <span class="mono">' + esc(codes[i]) + '</span>',
+      products: active, allowNew: opts.allowNew && canAddProduct() });
+    if (!prod) return;
+    if (prod.__new) {   // saved with its barcode already: nothing left to link
+      const np = await newProductFromBarcode(codes[i], prod.name);
+      if (!np) return;
+      products.push(np);
+      const row = b.closest('.link-row');
+      if (row) row.remove();
+      if (onLinked) onLinked(codes[i], np);
+      if (!m.el.querySelector('.link-row')) { done(); m.close(); }
+      return;
+    }
+    chosen[i] = prod;
+    setPickBtn(b, prod);
+  });
+  m.el.closest('.modal-wrap').querySelector('[data-close]').addEventListener('click', done);
+}
+
+/** Saves one barcode on a product and updates the product lists already loaded in the browser. */
+async function saveBarcodeLink(prod, code, products) {
+  const r = await call('linkBarcode', { sku: prod.SKU, barcode: code });
+  [products, S.cache.products].forEach(list => {
+    const x = list && list.find(p => String(p.SKU) === String(r.sku));
+    if (x) x.Barcode = r.barcode;
+  });
+  prod.Barcode = r.barcode;
+  return prod;
+}
+
+/** One product: scan (or photograph) its barcode and save it right away. */
+function tagProductBarcode(p, products, after) {
+  openScanner({
+    title: 'Barcode for ' + p.Name, continuous: false, preferPhoto: true,
+    hint: 'Scan the barcode on this product. It is saved right away.',
+    onScan: async code => {
+      const other = findProductByCode(products.filter(x => String(x.SKU) !== String(p.SKU)), code);
+      if (other && productBarcodes(other).some(b => barcodeKeys(code).indexOf(b) !== -1)) {
+        return { ok: false, text: 'This barcode already belongs to ' + other.Name + '.' };
+      }
+      await saveBarcodeLink(p, code, products);
+      return { ok: true, text: 'Saved on ' + p.Name };
+    },
+    onClose: () => { if (after) after(); },
+  });
+}
+
+/** Many products: scan barcodes one after another; a new barcode asks which product it belongs to. */
+function tagByScanning(products, after) {
+  const active = products.filter(x => x.Active);
+  let linked = 0;
+  openScanner({
+    title: 'Tag barcodes',
+    hint: 'Scan a product’s barcode. A new barcode asks which product it is, or lets you add it as a new product. Known barcodes just show their product.',
+    onScan: async code => {
+      const known = findProductByCode(products, code);
+      if (known) return { ok: true, text: 'Already tagged: ' + known.Name };
+      const prod = await pickProduct({ title: 'Which product is this?', subtitle: 'New barcode <span class="mono">' + esc(code) + '</span>',
+        products: active, allowNew: canAddProduct() });
+      if (!prod) return { ok: false, text: 'Not linked (skipped).' };
+      if (prod.__new) {
+        const np = await newProductFromBarcode(code, prod.name);
+        if (!np) return { ok: false, text: 'New product not saved (cancelled).' };
+        products.push(np); active.push(np);
+        linked++;
+        return { ok: true, text: 'New product added: ' + np.Name };
+      }
+      await saveBarcodeLink(prod, code, products);
+      linked++;
+      return { ok: true, text: 'Tagged: ' + prod.Name };
+    },
+    onClose: () => {
+      if (linked) toast(linked + ' barcode' + (linked > 1 ? 's' : '') + ' saved.', 'ok');
+      if (after) after();
+    },
+  });
+}
+
+/* ---------------- damage photos ---------------- */
+
+/** Links for a PhotoUrls cell (JSON list saved by the server). */
+function photoLinks(json) {
+  let list = [];
+  try { list = typeof json === 'string' ? (json ? JSON.parse(json) : []) : (json || []); } catch (e) { list = []; }
+  return list.map((p, i) => '<a href="' + esc(p.url) + '" target="_blank">Photo ' + (i + 1) + '</a>').join(' · ');
+}
+
+/** Uploads files one by one (photos are shrunk on the device first); returns how many were sent. */
+async function uploadDamagePhotos(target, files) {
+  for (let i = 0; i < files.length; i++) {
+    const p = await fileToPayload(files[i]);
+    toast('Uploading photo ' + (i + 1) + ' of ' + files.length + ' (' +
+      (p.after < p.before ? sizeLabel(p.before) + ' → ' : '') + sizeLabel(p.after) + ')…');
+    await call('uploadDamagePhoto', { target: target, fileName: p.fileName, mimeType: p.mimeType, data: p.data });
+  }
+  return files.length;
+}
+
+/* ---------------- Stock on hand ---------------- */
+
+VIEWS.inventory = async function (v, params) {
+  if (can('stock.damage')) topAction('Set aside expired', () => confirmSetAsideExpired(() => S.refresh && S.refresh()), '');
+  let tab = params.tab || 'products';
+  v.innerHTML = '<div class="tabs"><button class="tab" data-tab="products">By product</button><button class="tab" data-tab="lots">By LOT</button></div>' +
+    '<div class="toolbar"><input type="search" id="i-q" placeholder="Search product, SKU, LOT…" style="flex:1;max-width:340px">' +
+    selectHtml('i-filter', [['', 'All'], ['LOW', 'Low stock'], ['NEAR_EXPIRY', 'Near expiry'], ['EXPIRED', 'Expired']], params.filter || '') +
+    groupFilterHtml('i') +
+    (params.sku ? '<span class="badge maroon">' + (isInternalKey(params.sku) ? 'One product' : 'SKU ' + esc(params.sku)) + ' <a href="#" id="i-clear">clear</a></span>' : '') +
+    '</div><div id="i-body"></div>';
+  let sku = params.sku || '';
+  const body = v.querySelector('#i-body');
+  let data = null;
+  const render = () => {
+    v.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+    const q = val(v, 'i-q').toLowerCase(), f = val(v, 'i-filter');
+    if (tab === 'products') {
+      const lotsBySku = {};
+      data.lots.filter(l => l.QtyOnHand > 0).forEach(l => { (lotsBySku[l.SKU] = lotsBySku[l.SKU] || []).push(l); });
+      const rows = data.stock.filter(s => (!q || [s.SKU, s.Name, s.Brand, s.Category, s.Subcategory, s.Storage, s.Tags].join(' ').toLowerCase().indexOf(q) !== -1) &&
+        matchGroups(v, 'i', s) &&
+        (!f || (f === 'LOW' && s.Low) || (f === 'NEAR_EXPIRY' && s.NearExpiry > 0) || (f === 'EXPIRED' && s.Expired > 0)));
+      body.innerHTML = tableHtml([
+        { label: 'Product', html: s => '<b>' + esc(s.Name) + '</b><div class="small muted">' + skuText(s.SKU) +
+          (groupLine(s) ? ' · ' + groupLine(s) : '') + '</div>' + (visibleTags(s.Tags) ? '<div>' + tagBadges(visibleTags(s.Tags)) + '</div>' : '') },
+        { label: 'Available', html: s => '<b>' + qty(s.Available) + '</b> ' + esc(s.Unit) +
+          (s.OpenedLabel ? '<div class="small" style="color:var(--warn)" title="Opened leftovers from the kitchen, not sellable">+ ' + esc(s.OpenedLabel) + ' opened</div>' : ''), r: true, cls: 'nowrap' },
+        { label: 'Near expiry', html: s => s.NearExpiry ? '<span class="badge warn">' + qty(s.NearExpiry) + '</span>' : '—', r: true },
+        { label: 'Expired', html: s => s.Expired ? '<span class="badge bad">' + qty(s.Expired) + '</span>' : '—', r: true },
+        { label: 'Set aside', html: s => s.SetAside ? qty(s.SetAside) : '—', r: true },
+        { label: 'Batches (earliest expiry first)', html: s => batchChips(s, lotsBySku[s.SKU] || []) },
+        { label: 'Low at', html: s => qty(s.LowAt !== undefined ? s.LowAt : s.ReorderLevel) + (s.ReorderLevel ? '' : ' <span class="small muted">std</span>') +
+          (s.Low ? ' <span class="badge warn">Low</span>' : ''), r: true },
+        { label: '', cls: 'nowrap', html: s =>
+          (canSetSku() && isInternalKey(s.SKU) ? '<button class="btn sm primary" data-addsku="' + esc(s.SKU) + '">Add SKU</button> ' : '') +
+          (can('inventory.view') ? '<button class="btn sm ghost" data-card="' + esc(s.SKU) + '">Stock card</button>' : '') },
+      ], rows, { click: true, empty: 'No products match.' });
+      bindRows(body, rows, s => go('inventory', { tab: 'lots', sku: s.SKU }));
+      body.querySelectorAll('[data-morelots]').forEach(b => b.onclick = e => { e.stopPropagation(); go('inventory', { tab: 'lots', sku: b.dataset.morelots }); });
+      body.querySelectorAll('[data-card]').forEach(b => b.onclick = () => go('movements', { sku: b.dataset.card }));
+      body.querySelectorAll('[data-addsku]').forEach(b => b.onclick = () => skuForm(data.stock.find(s => s.SKU === b.dataset.addsku)));
+    } else {
+      const prodOf = {};
+      data.stock.forEach(s => { prodOf[s.SKU] = s; });
+      const rows = data.lots.filter(l => (!q || (l.SKU + ' ' + l.ProductName + ' ' + l.LotNo + ' ' + l.Location).toLowerCase().indexOf(q) !== -1) &&
+        matchGroups(v, 'i', prodOf[l.SKU] || {}) &&
+        (!f || f === l.ExpiryStatus || (f === 'LOW')));
+      body.innerHTML = tableHtml([
+        { label: 'Product', html: l => '<b>' + esc(l.ProductName) + '</b><div class="small muted">' + esc(l.SKU) + '</div>' },
+        { label: 'LOT', key: 'LotNo', cls: 'mono' },
+        { label: 'BB date', html: l => niceDate(l.BBDate), cls: 'nowrap' },
+        { label: 'Expiry', html: l => expiryBadge(l.ExpiryStatus, l.DaysToExpiry) },
+        { label: 'On hand', html: l => '<b>' + qty(l.QtyOnHand) + '</b>', r: true },
+        { label: 'Set aside', html: l => l.QtySetAside ? qty(l.QtySetAside) : '—', r: true },
+        { label: 'Location', key: 'Location' },
+        { label: '', html: l => can('stock.damage') && l.QtyOnHand > 0 ? '<button class="btn sm" data-dmg="' + esc(l.LotID) + '">Declare damaged / expired</button>' : '' },
+      ], rows, { empty: 'No lots match.' });
+      body.querySelectorAll('[data-dmg]').forEach(b => b.onclick = () => declareDamageForm(data.lots.find(l => l.LotID === b.dataset.dmg)));
+    }
+  };
+  const load = async () => {
+    body.innerHTML = loadingHtml();
+    const [stock, lots] = await Promise.all([call('stockSummary'), call('listLots', { sku: sku })]);
+    S.cache.stock = stock;
+    data = { stock: stock, lots: lots };
+    fillGroupFilters(v, 'i', stock);
+    render();
+  };
+  v.querySelectorAll('.tab').forEach(t => t.onclick = () => { tab = t.dataset.tab; render(); });
+  v.querySelector('#i-q').oninput = debounce(render, 200);
+  ['i-filter', 'i-cat', 'i-store', 'i-tag'].forEach(id => v.querySelector('#' + id).onchange = render);
+  const clr = v.querySelector('#i-clear');
+  if (clr) clr.onclick = e => { e.preventDefault(); go('inventory', { tab: tab }); };
+  S.refresh = load;
+  await load();
+};
+
+/** Batch chips for one product: "Dec 23, 2026 · 12 btl · 26 days", earliest expiry first, coloured by status. */
+function batchChips(s, lots) {
+  if (!lots.length) return '<span class="muted">—</span>';
+  const sorted = lots.slice().sort((a, b) => String(a.BBDate || '9999').localeCompare(String(b.BBDate || '9999')));
+  const chip = l => {
+    const cls = l.ExpiryStatus === 'EXPIRED' ? 'bad' : l.ExpiryStatus === 'NEAR_EXPIRY' ? 'warn' : l.ExpiryStatus === 'NO_DATE' ? '' : 'ok';
+    const when = l.ExpiryStatus === 'EXPIRED' ? 'expired' : l.DaysToExpiry === null || l.DaysToExpiry === undefined ? 'no BB date' : l.DaysToExpiry + ' days';
+    return '<span class="batch ' + cls + '" title="LOT ' + esc(l.LotNo) + (l.Location ? ' · ' + esc(l.Location) : '') + '">' +
+      '<b>' + (l.BBDate ? niceDate(l.BBDate) : 'No BB') + '</b> · ' + qty(l.QtyOnHand) + ' ' + esc(s.Unit) + ' · ' + when + '</span>';
+  };
+  return '<div class="batches">' + sorted.slice(0, 3).map(chip).join('') +
+    (sorted.length > 3 ? '<button class="btn sm ghost" data-morelots="' + esc(s.SKU) + '">+' + (sorted.length - 3) + ' more</button>' : '') + '</div>';
+}
+
+function declareDamageForm(lot) {
+  openModal({
+    title: 'Declare damaged / expired',
+    body: '<div class="alert warn">Damaged or expired items must be <b>set aside immediately</b>. They will be removed from sellable stock.</div>' +
+      '<div class="kv"><div><span>Product</span><b>' + esc(lot.ProductName) + '</b></div><div><span>LOT</span><b class="mono">' + esc(lot.LotNo) + '</b></div>' +
+      '<div><span>BB date</span><b>' + niceDate(lot.BBDate) + '</b></div><div><span>On hand</span><b>' + qty(lot.QtyOnHand) + '</b></div></div><hr class="sep">' +
+      '<div class="form-grid">' + field('Reason', selectHtml('dm-reason', [['DAMAGED', 'Damaged'], ['EXPIRED', 'Expired']], lot.ExpiryStatus === 'EXPIRED' ? 'EXPIRED' : 'DAMAGED')) +
+      field('Quantity', inputHtml('dm-qty', '', 'type="number" min="0" step="any" max="' + lot.QtyOnHand + '"')) + '</div>' +
+      field('Details', '<textarea id="dm-notes" placeholder="What is the damage? Where is it set aside?"></textarea>') +
+      field('Photos of the damage (optional)', '<input type="file" id="dm-photo" accept="image/*,application/pdf" multiple>'),
+    actions: [{ label: 'Cancel' }, { label: 'Set aside', cls: 'primary', onClick: async el => {
+      const res = await call('declareDamage', { lotId: lot.LotID, reason: val(el, 'dm-reason'), qty: val(el, 'dm-qty'), notes: val(el, 'dm-notes') });
+      const files = el.querySelector('#dm-photo').files;
+      let sent = 0;
+      if (files.length) {
+        try { sent = await uploadDamagePhotos({ kind: 'movement', moveId: res.moveId }, files); }
+        catch (e) { toast('Declared, but the photo upload failed: ' + e.message, 'bad'); }
+      }
+      toast('Declared and set aside' + (sent ? ' with ' + sent + ' photo(s)' : '') + '.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+}
+
+function confirmSetAsideExpired(after) {
+  openModal({
+    title: 'Set aside all expired stock',
+    body: '<p>Every lot past its BB date will be moved out of sellable stock into the Damaged / Expired list.</p>',
+    actions: [{ label: 'Cancel' }, { label: 'Set aside expired', cls: 'primary', onClick: async () => {
+      const r = await call('setAsideExpired');
+      toast(r.lots ? r.lots + ' lot(s), ' + qty(r.units) + ' units set aside.' : 'No expired stock on hand.', 'ok');
+      if (after) after();
+    } }],
+  });
+}
+
+/* ---------------- Damaged / expired (set aside) ---------------- */
+
+const DAMAGE_TYPES = ['DAMAGED', 'EXPIRED', 'RECEIVED_DAMAGED'];
+
+/** Attach photos to an existing damage record (e.g., one declared before photos were added). */
+function addDamagePhotoForm(moveId, title, after) {
+  openModal({
+    title: 'Add damage photo',
+    body: '<p>' + title + '</p>' + field('Photos of the damage', '<input type="file" id="ap-files" accept="image/*,application/pdf" multiple>'),
+    actions: [{ label: 'Cancel' }, { label: 'Upload', cls: 'primary', onClick: async el => {
+      const files = el.querySelector('#ap-files').files;
+      if (!files.length) throw new Error('Choose at least one photo.');
+      const n = await uploadDamagePhotos({ kind: 'movement', moveId: moveId }, files);
+      toast(n + ' photo(s) saved to Google Drive.', 'ok');
+      if (after) after();
+    } }],
+  });
+}
+
+VIEWS.setaside = async function (v) {
+  v.innerHTML = '<div class="card"><h2>Set-aside stock <span class="muted">damaged / expired, not sellable</span><span class="spacer"></span>' +
+    '<a id="sa-folder" class="btn sm" target="_blank" hidden>Open damage photos folder</a></h2><div id="sa-lots"></div></div>' +
+    '<div class="card"><h2>Damage reported at receiving <span class="muted">waiting for Stock In; set aside once the warehouse confirms</span></h2><div id="sa-pending"></div></div>' +
+    '<div class="card"><h2>Recent declarations</h2><div id="sa-moves"></div></div>';
+  const load = async () => {
+    const [lots, moves, pending] = await Promise.all([
+      call('listLots', { setAsideOnly: true }), call('listMovements', { limit: 1500 }), call('listPendingDamage'),
+    ]);
+    call('damageFolder').then(f => { const a = v.querySelector('#sa-folder'); if (a) { a.href = f.url; a.hidden = false; } }).catch(() => {});
+    const dmgMoves = moves.filter(m => DAMAGE_TYPES.indexOf(m.Type) !== -1);   // newest first
+    const lotPhotos = l => {
+      const all = [];
+      dmgMoves.filter(m => m.LotID === l.LotID).forEach(m => {
+        try { (m.PhotoUrls ? JSON.parse(m.PhotoUrls) : []).forEach(p => all.push(p)); } catch (e) { /* bad cell */ }
+      });
+      return all;
+    };
+    const latestMove = l => dmgMoves.find(m => m.LotID === l.LotID);
+    const noPhoto = '<span class="badge warn">No photo</span>';
+    const box = v.querySelector('#sa-lots');
+    box.innerHTML = tableHtml([
+      { label: 'Product', html: l => '<b>' + esc(l.ProductName) + '</b><div class="small muted">' + esc(l.SKU) + '</div>' },
+      { label: 'LOT', key: 'LotNo', cls: 'mono' },
+      { label: 'BB date', html: l => niceDate(l.BBDate) },
+      { label: 'Set aside', html: l => '<b>' + qty(l.QtySetAside) + '</b>', r: true },
+      { label: 'Location', key: 'Location' },
+      { label: 'Damage photos', html: l => { const ps = lotPhotos(l); return ps.length ? '<span class="small">' + photoLinks(ps) + '</span>' : noPhoto; } },
+      { label: '', cls: 'nowrap', html: l =>
+        (can('stock.damage') && latestMove(l) ? '<button class="btn sm" data-addphoto-lot="' + esc(l.LotID) + '">Add photo</button> ' : '') +
+        (can('stock.dispose') ? '<button class="btn sm" data-disp="' + esc(l.LotID) + '">Dispose / return</button>' : '') },
+    ], lots, { empty: 'Nothing set aside.' });
+    box.querySelectorAll('[data-addphoto-lot]').forEach(b => b.onclick = () => {
+      const lot = lots.find(l => l.LotID === b.dataset.addphotoLot);
+      addDamagePhotoForm(latestMove(lot).MoveID, '<b>' + esc(lot.ProductName) + '</b> · LOT ' + esc(lot.LotNo) + ' · ' + qty(lot.QtySetAside) + ' set aside', load);
+    });
+
+    const pend = v.querySelector('#sa-pending');
+    pend.innerHTML = tableHtml([
+      { label: 'Receiving', html: p => '<b class="mono">' + esc(p.ReceivingID) + '</b><div class="small muted">' + esc(p.Supplier) + '</div>' },
+      { label: 'Product', html: p => esc(p.ProductName) + '<div class="small muted">' + skuText(p.SKU) + '</div>' },
+      { label: 'LOT', key: 'LotNo', cls: 'mono' },
+      { label: 'Damaged', html: p => '<span class="badge bad">' + qty(p.QtyDamaged) + '</span>', r: true },
+      { label: 'Remarks', key: 'Remarks' },
+      { label: 'Damage photos', html: p => photoLinks(p.PhotoUrls) ? '<span class="small">' + photoLinks(p.PhotoUrls) + '</span>' : noPhoto },
+    ], pending, { click: true, empty: 'No damage waiting for Stock In.' });
+    bindRows(pend, pending, p => openReceiving(p.ReceivingID));
+    box.querySelectorAll('[data-disp]').forEach(b => b.onclick = () => {
+      const lot = lots.find(l => l.LotID === b.dataset.disp);
+      openModal({
+        title: 'Dispose / return set-aside stock',
+        body: '<p><b>' + esc(lot.ProductName) + '</b> · LOT ' + esc(lot.LotNo) + ' · ' + qty(lot.QtySetAside) + ' set aside</p>' +
+          field('Quantity', inputHtml('ds-qty', lot.QtySetAside, 'type="number" min="0" step="any"')) +
+          field('What happened?', '<textarea id="ds-notes" placeholder="e.g., Returned to supplier (RTS no. 123), disposed with witness"></textarea>'),
+        actions: [{ label: 'Cancel' }, { label: 'Confirm', cls: 'primary', onClick: async el => {
+          await call('disposeSetAside', { lotId: lot.LotID, qty: val(el, 'ds-qty'), notes: val(el, 'ds-notes') });
+          toast('Recorded.', 'ok'); load();
+        } }],
+      });
+    });
+    const recent = moves.filter(m => ['DAMAGED', 'EXPIRED', 'RECEIVED_DAMAGED', 'DISPOSED'].indexOf(m.Type) !== -1).slice(0, 100);
+    const mv = v.querySelector('#sa-moves');
+    mv.innerHTML = movementTable(recent, { addPhoto: true });
+    mv.querySelectorAll('[data-addphoto-move]').forEach(b => b.onclick = () => {
+      const m = recent.find(x => x.MoveID === b.dataset.addphotoMove);
+      addDamagePhotoForm(m.MoveID, '<b>' + esc(m.ProductName) + '</b> · LOT ' + esc(m.LotNo) + ' · ' + niceDate(m.Timestamp), load);
+    });
+  };
+  S.refresh = load;
+  await load();
+};
+
+/* ---------------- Stock movements ---------------- */
+
+const MOVE_TYPES = {
+  STOCK_IN: ['Stock in', 'ok'], RECEIVED_DAMAGED: ['Received damaged', 'bad'], STOCK_OUT: ['Delivered to client', 'maroon'],
+  DAMAGED: ['Damaged', 'bad'], EXPIRED: ['Expired', 'bad'], DISPOSED: ['Disposed / returned', ''],
+  RETURN: ['Returned (cancelled order)', 'info'], COUNT_ADJUST: ['Count adjustment', 'warn'],
+  KITCHEN_OUT: ['Kitchen Pull-out', 'maroon'], KITCHEN_RETURN: ['Back from kitchen (unopened)', 'info'],
+  DAMAGED_SALE: ['Damaged sold as-is', 'maroon'], DAMAGED_RETURN: ['Damaged back (cancelled order)', ''],
+  OPENED_OUT: ['Opened stock to kitchen', ''], OPENED_IN: ['Leftover back (opened)', 'ok'], OPENED_DISCARD: ['Opened stock discarded', 'bad'],
+};
+
+function movementTable(rows, opts) {
+  const addPhoto = m => opts && opts.addPhoto && can('stock.damage') && DAMAGE_TYPES.indexOf(m.Type) !== -1
+    ? ' <button class="btn sm ghost" data-addphoto-move="' + esc(m.MoveID) + '">Add photo</button>' : '';
+  const signed = n => { n = num(n); return n ? '<b style="color:' + (n > 0 ? 'var(--ok)' : 'var(--bad)') + '">' + (n > 0 ? '+' : '') + qty(n) + '</b>' : '—'; };
+  const anyOpened = rows.some(m => m.OpenedLabel);
+  return tableHtml([
+    { label: 'When', html: m => niceDate(m.Timestamp), cls: 'nowrap' },
+    { label: 'Type', html: m => { const t = MOVE_TYPES[m.Type] || [m.Type, '']; return '<span class="badge ' + t[1] + '">' + esc(t[0]) + '</span>'; } },
+    { label: 'Product', html: m => esc(m.ProductName) + '<div class="small muted">' + skuText(m.SKU) + '</div>' },
+    { label: 'LOT', key: 'LotNo', cls: 'mono' },
+    { label: 'Sellable', html: m => signed(m.Qty), r: true },
+    { label: 'Set aside', html: m => signed(m.SetAsideQty), r: true },
+  ].concat(anyOpened ? [{ label: 'Opened', html: m => m.OpenedLabel ? '<b style="color:' + (m.OpenedLabel[0] === '+' ? 'var(--ok)' : 'var(--bad)') + '">' + esc(m.OpenedLabel) + '</b>' : '—', r: true, cls: 'nowrap' }] : []).concat([
+    { label: 'Reference', html: m => esc(m.RefType) + (m.RefID ? '<div class="small mono">' + esc(m.RefID) + '</div>' : '') },
+    { label: 'By', html: m => '<span class="small">' + esc(m.User) + '</span>' },
+    { label: 'Notes', html: m => '<span class="small">' + esc(m.Notes) + '</span>' },
+    { label: 'Photos', html: m => '<span class="small">' + photoLinks(m.PhotoUrls) + '</span>' + addPhoto(m) },
+  ]), rows, { empty: 'No movements found.' });
+}
+
+/** Opens the horizontal stock ledger (separate spreadsheet: one tab per month, days across, one column per movement). */
+async function openStockLedger(rebuild) {
+  // open the tab first (browsers block pop-ups opened after a server call)
+  const w = window.open('', '_blank');
+  try {
+    const r = rebuild ? await call('rebuildLedger', {}) : await call('ledgerInfo', {});
+    if (!r.url) {
+      if (w) w.close();
+      toast('The stock ledger is created with the first stock movement. Press "Rebuild ledger" to create it now.', 'warn');
+      return;
+    }
+    if (rebuild) toast(r.message, 'ok');
+    if (w) w.location.href = r.url; else window.open(r.url, '_blank');
+  } catch (e) {
+    if (w) w.close();
+    toast(e.message, 'bad');
+  }
+}
+
+VIEWS.movements = async function (v, params) {
+  topAction('Stock ledger ↗', () => openStockLedger(false), '');
+  if (!S.boot.preview) topAction('Rebuild ledger', () => openStockLedger(true), 'ghost');
+  v.innerHTML = '<div class="alert info small">The <b>stock ledger</b> shows this list across: one row per product, each day across, and one column per movement ' +
+    '(stock in by supplier, delivered by client, kitchen pull-outs, returns, damaged / expired, count adjustments). Each movement is written into it the moment it is saved. <b>Rebuild ledger</b> is only needed to redraw a month (e.g. after editing Movements by hand).</div>' +
+    '<div class="toolbar">' +
+    selectHtml('m-type', [['', 'All types']].concat(Object.keys(MOVE_TYPES).map(k => [k, MOVE_TYPES[k][0]])), '') +
+    '<input type="search" id="m-q" placeholder="Search product, LOT, reference…" value="' + esc(params.sku || '') + '" style="flex:1;max-width:300px">' +
+    '<label class="row small">From ' + inputHtml('m-from', '', 'type="date" style="width:auto"') + '</label>' +
+    '<label class="row small">To ' + inputHtml('m-to', '', 'type="date" style="width:auto"') + '</label>' +
+    reportBtnHtml('m-export') + '</div><div id="m-list"></div>';
+  const list = v.querySelector('#m-list');
+  let rows = [];
+  v.querySelector('#m-export').onclick = () => {
+    const t = val(v, 'm-type');
+    exportReport({
+      title: 'Stock Movements',
+      subtitle: [t ? (MOVE_TYPES[t] || [t])[0] : 'All types', val(v, 'm-q') ? 'search "' + val(v, 'm-q') + '"' : '',
+        val(v, 'm-from') || val(v, 'm-to') ? plainDate(val(v, 'm-from')) + ' to ' + (plainDate(val(v, 'm-to')) || 'today') : 'latest entries'].filter(String).join(' · '),
+      sheets: [{ name: 'Movements', head: ['Date / time', 'Type', 'SKU', 'Product', 'LOT', 'BB date', 'Sellable qty', 'Set-aside qty', 'Reference', 'Ref. no.', 'By', 'Notes'],
+        numeric: [6, 7], rows: rows.map(m => [String(m.Timestamp || ''), (MOVE_TYPES[m.Type] || [m.Type])[0], isInternalKey(m.SKU) ? '' : m.SKU, m.ProductName,
+          m.LotNo, plainDate(m.BBDate), num(m.Qty) || '', num(m.SetAsideQty) || '', m.RefType, m.RefID, m.User, m.Notes]) }],
+    });
+  };
+  const load = async () => {
+    list.innerHTML = loadingHtml();
+    rows = await call('listMovements', { type: val(v, 'm-type'), search: val(v, 'm-q'), from: val(v, 'm-from'), to: val(v, 'm-to'), limit: 500 });
+    list.innerHTML = movementTable(rows) + (rows.length === 500 ? '<p class="small muted">Showing the latest 500. Narrow the filters to see older entries, or open the Movements tab in the sheet.</p>' : '');
+  };
+  ['m-type', 'm-from', 'm-to'].forEach(id => { v.querySelector('#' + id).onchange = load; });
+  v.querySelector('#m-q').oninput = debounce(load, 400);
+  S.refresh = load;
+  await load();
+};
+
+/* ---------------- Month-end & spot checks ---------------- */
+
+VIEWS.counts = async function (v) {
+  if (can('count.edit')) {
+    topAction('Start month-end count', () => startCountForm('MONTH-END'));
+    topAction('Spot check', () => startCountForm('SPOT CHECK'), '');
+  }
+  {   // monthly report: everyone who can see inventory (icon stays visible on phones)
+    const rb = document.createElement('button');
+    rb.className = 'btn';
+    rb.title = 'Monthly stock report';
+    rb.innerHTML = '<span>📊</span><span class="lbl">Monthly report</span>';
+    rb.onclick = () => openMonthReport(S.boot.today.slice(0, 7));
+    document.getElementById('top-actions').appendChild(rb);
+  }
+  v.innerHTML = (can('reports.monthend') ? '<div class="card me-reports"><h2>Month-end reports <span class="badge maroon">Admin only</span></h2><div id="me-rep"></div></div>' : '') +
+    '<div class="alert info">Month-end: Admin and Inventory personnel count all stocks. The manual count must tally with the system; when posted, the system is adjusted to the physical count and every variance is logged.</div><div id="c-list"></div>';
+  const list = v.querySelector('#c-list');
+  if (can('reports.monthend')) loadMonthEndReports(v.querySelector('#me-rep'));
+  const load = async () => {
+    list.innerHTML = loadingHtml();
+    const rows = await call('listCounts');
+    list.innerHTML = tableHtml([
+      { label: 'Count', html: c => '<b class="mono">' + esc(c.CountID) + '</b>' },
+      { label: 'Type', key: 'Type' },
+      { label: 'Period', key: 'Period' },
+      { label: 'Progress', html: c => c.counted + ' / ' + c.lines + ' lots counted' },
+      { label: 'Variances', html: c => c.withVariance ? '<span class="badge warn">' + c.withVariance + '</span>' : '0' },
+      { label: 'Status', html: c => '<span class="badge ' + (c.Status === 'POSTED' ? 'ok' : 'warn') + '">' + esc(c.Status) + '</span>' },
+      { label: 'Started', html: c => niceDate(c.CreatedAt) + '<div class="small muted">' + esc(c.CreatedBy) + '</div>' },
+    ], rows, { click: true, empty: 'No counts yet.' });
+    bindRows(list, rows, c => openCount(c.CountID));
+  };
+  S.refresh = load;
+  await load();
+};
+
+function startCountForm(type) {
+  const ym = S.boot.today.slice(0, 7);
+  openModal({
+    title: type === 'MONTH-END' ? 'Start month-end count' : 'Start spot check',
+    body: '<p>The system will list every lot with stock on hand and snapshot its system quantity.</p>' +
+      field('Period', inputHtml('ct-period', ym, 'type="month"')) +
+      field('Notes', inputHtml('ct-notes', '', 'placeholder="Counted by…"')),
+    actions: [{ label: 'Cancel' }, { label: 'Start', cls: 'primary', onClick: async el => {
+      const r = await call('startCount', { type: type, period: val(el, 'ct-period'), notes: val(el, 'ct-notes') });
+      toast('Count started: ' + r.lines + ' lots.', 'ok');
+      if (S.refresh) S.refresh();
+      openCount(r.countId);
+    } }],
+  });
+}
+
+async function openCount(id) {
+  const m = openModal({ title: 'Count ' + id, wide: true, body: loadingHtml() });
+  let d;
+  try { d = await call('getCount', { countId: id }); }
+  catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); return; }
+  const c = d.count;
+  const open = c.Status === 'OPEN';
+  const editable = open && can('count.edit');
+  m.setTitle(c.Type + ' count ' + c.CountID + ' — ' + c.Period);
+  const varCell = l => {
+    if (l.PhysicalQty === '' || l.PhysicalQty === null) return '<span class="muted">—</span>';
+    const v = num(l.PhysicalQty) - num(l.SystemQty);
+    return v ? '<b style="color:' + (v > 0 ? 'var(--ok)' : 'var(--bad)') + '">' + (v > 0 ? '+' : '') + qty(v) + '</b>' : '<span class="badge ok">Tally</span>';
+  };
+  m.setBody(
+    '<div class="seg" role="tablist"><button type="button" class="on" data-tab="lots">Count by lot</button>' +
+      '<button type="button" data-tab="month">Monthly breakdown</button></div>' +
+    '<div id="ct-month" hidden></div><div id="ct-lots">' +
+    '<div class="row"><span class="badge ' + (open ? 'warn' : 'ok') + '">' + esc(c.Status) + '</span><span id="ct-sum" class="small muted"></span><div class="spacer"></div>' +
+    '<input type="search" id="ct-q" placeholder="Filter product / LOT" style="max-width:240px"></div><div style="height:12px"></div>' +
+    tableHtml([
+      { label: 'Product', html: l => '<b>' + esc(l.ProductName) + '</b><div class="small muted">' + esc(l.SKU) + '</div>' },
+      { label: 'LOT', key: 'LotNo', cls: 'mono' },
+      { label: 'BB date', html: l => niceDate(l.BBDate), cls: 'nowrap' },
+      { label: 'System', html: l => qty(l.SystemQty), r: true },
+      { label: 'Physical', html: l => editable ? '<input type="number" min="0" step="any" data-phys="' + esc(l.LotID) + '" value="' + (l.PhysicalQty === '' ? '' : num(l.PhysicalQty)) + '" style="width:90px">' : (l.PhysicalQty === '' ? '—' : qty(l.PhysicalQty)), r: true },
+      { label: 'Variance', html: l => '<span data-var="' + esc(l.LotID) + '">' + varCell(l) + '</span>', r: true },
+      { label: 'Remarks', html: l => editable ? '<input data-rem="' + esc(l.LotID) + '" value="' + esc(l.Remarks) + '" placeholder="Required if variance">' : esc(l.Remarks) },
+    ], d.lines) + '</div>');
+  const el = m.el;
+  // Monthly breakdown tab: Beginning + In + Returns − Dispatched − Kitchen − Damaged ± Adjust = Ending; physical from this count
+  const physNow = () => {
+    const by = {};
+    d.lines.forEach(l => {
+      const inp = el.querySelector('[data-phys="' + l.LotID + '"]');
+      const v = inp ? inp.value : (l.PhysicalQty === null ? '' : String(l.PhysicalQty));
+      if (v !== '') by[l.SKU] = (by[l.SKU] || 0) + num(v);
+    });
+    return by;
+  };
+  let monthData = null;
+  const showTab = async tab => {
+    el.querySelectorAll('.seg [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+    el.querySelector('#ct-lots').hidden = tab !== 'lots';
+    const box = el.querySelector('#ct-month');
+    box.hidden = tab !== 'month';
+    if (tab !== 'month') return;
+    if (!monthData) {
+      box.innerHTML = loadingHtml();
+      try { monthData = await call('monthReport', { countId: c.CountID }); }
+      catch (e) { box.innerHTML = '<div class="alert bad">' + esc(e.message) + '</div>'; return; }
+    }
+    renderMonthReport(box, monthData, physNow());
+  };
+  el.querySelectorAll('.seg [data-tab]').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+  const byId = {};
+  d.lines.forEach(l => { byId[l.LotID] = l; });
+  const summary = () => {
+    let counted = 0, vars = 0;
+    d.lines.forEach(l => {
+      const inp = el.querySelector('[data-phys="' + l.LotID + '"]');
+      const p = inp ? inp.value : l.PhysicalQty;
+      if (p !== '' && p !== null) { counted++; if (num(p) !== num(l.SystemQty)) vars++; }
+    });
+    el.querySelector('#ct-sum').textContent = counted + ' of ' + d.lines.length + ' lots counted · ' + vars + ' with variance';
+  };
+  el.addEventListener('input', e => {
+    const id = e.target.dataset.phys;
+    if (id) {
+      const l = byId[id];
+      el.querySelector('[data-var="' + id + '"]').innerHTML = varCell({ PhysicalQty: e.target.value, SystemQty: l.SystemQty });
+      summary();
+    }
+  });
+  el.querySelector('#ct-q').oninput = e => {
+    const q = e.target.value.toLowerCase();
+    el.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const l = d.lines[i];
+      tr.hidden = q && (l.ProductName + ' ' + l.SKU + ' ' + l.LotNo).toLowerCase().indexOf(q) === -1;
+    });
+  };
+  summary();
+  const collect = () => d.lines.map(l => ({
+    lotId: l.LotID,
+    physicalQty: el.querySelector('[data-phys="' + l.LotID + '"]').value,
+    remarks: el.querySelector('[data-rem="' + l.LotID + '"]').value,
+  }));
+  const actions = [{ label: 'Close' }];
+  if (editable) actions.push({ label: 'Save progress', onClick: async () => {
+    await call('saveCount', { countId: c.CountID, lines: collect() });
+    toast('Saved.', 'ok');
+    if (S.refresh) S.refresh();
+    return false;
+  } });
+  if (open && can('count.post')) actions.push({ label: 'Post & adjust system', cls: 'primary', onClick: async (_, closeCount) => {
+    if (editable) await call('saveCount', { countId: c.CountID, lines: collect() });
+    openModal({
+      title: 'Post this count?',
+      body: '<p>System quantities will be adjusted to the physical count, and each variance will be logged as a count adjustment. This cannot be undone.</p>',
+      actions: [{ label: 'Not yet' }, { label: 'Post count', cls: 'primary', onClick: async () => {
+        const r = await call('postCount', { countId: c.CountID });
+        toast('Posted. ' + r.adjusted + ' lot(s) adjusted, net variance ' + qty(r.netVariance) + '.', 'ok');
+        closeCount();
+        if (S.refresh) S.refresh();
+      } }],
+    });
+    return false;
+  } });
+  m.setActions(actions);
+}
+
+/* ---------------- End-of-month reports (automatic, Admin only) ---------------- */
+
+async function loadMonthEndReports(box) {
+  box.innerHTML = loadingHtml();
+  let rows;
+  try { rows = await call('listMonthEndReports'); }
+  catch (e) { box.innerHTML = '<div class="alert bad">' + esc(e.message) + '</div>'; return; }
+  const prev = (() => { const d = new Date(S.boot.today + 'T00:00'); d.setMonth(d.getMonth() - 1); return d.toISOString().slice(0, 7); })();
+  box.innerHTML = '<p class="small muted">Made automatically on the 1st of every month for the month that just ended: stock by product, deliveries, ' +
+      'incoming stocks, damaged &amp; disposed. Only Admin accounts can open these files.</p>' +
+    (rows.length ? rows.map(r => '<div class="me-row"><div><b>' + esc(r.Title || r.Period) + '</b><div class="small muted">Made ' + esc(String(r.CreatedAt || '').slice(0, 16)) +
+        ' · ' + esc(r.CreatedBy) + '</div></div>' +
+      (r.Missing ? '<span class="badge bad">File not found</span>' :
+        '<div class="report-links inline"><a class="btn sm primary" target="_blank" href="' + esc(r.xlsx) + '">⬇ Excel</a>' +
+        '<a class="btn sm" target="_blank" href="' + esc(r.pdf) + '">🖨 Print</a>' +
+        '<a class="btn sm ghost" target="_blank" href="' + esc(r.url) + '">Sheets ↗</a></div>') + '</div>').join('')
+      : '<div class="small muted" style="margin:8px 0">No reports yet. The first one is made on the 1st of next month, or make one now.</div>') +
+    '<div class="row" style="margin-top:10px"><label class="row small">Month ' + inputHtml('me-period', prev, 'type="month" style="width:auto"') + '</label>' +
+    '<button type="button" class="btn sm" id="me-make">Make / remake report</button></div>';
+  box.querySelector('#me-make').onclick = async e => {
+    const b = e.currentTarget;
+    b.disabled = true; b.textContent = 'Making report…';
+    try { await call('generateMonthEndReport', { period: val(box, 'me-period') }); toast('Report ready.', 'ok'); loadMonthEndReports(box); }
+    catch (err) { toast(err.message, 'bad'); b.disabled = false; b.textContent = 'Make / remake report'; }
+  };
+}
+
+/* ---------------- Monthly stock report ---------------- */
+
+/** Table of the monthly breakdown. phys = { SKU: physical total } (live from an open count), optional. */
+function renderMonthReport(box, r, phys) {
+  const withCount = !!r.countId;
+  const rows = r.rows.map(o => {
+    if (!withCount) return o;
+    const p = phys && phys[o.SKU] !== undefined ? phys[o.SKU] : o.Physical;
+    return Object.assign({}, o, { Physical: p, Variance: p === null || p === undefined ? null : p - o.Expected });
+  });
+  const minus = v => num(v) ? '−' + qty(v) : '0';
+  const signed = v => num(v) ? (v > 0 ? '+' : '−') + qty(Math.abs(v)) : '0';
+  const tot = k => rows.reduce((s, o) => s + (num(o[k]) || 0), 0);
+  const cols = [
+    { label: 'Product', html: o => '<b>' + esc(o.ProductName) + '</b><div class="small muted">' + esc(o.Code || '') + '</div>' },
+    { label: 'Beginning', html: o => qty(o.Beginning), r: true },
+    { label: 'Stocked in', html: o => num(o.In) ? '+' + qty(o.In) : '0', r: true },
+    { label: 'Returns', html: o => num(o.Returns) ? '+' + qty(o.Returns) : '0', r: true, cls: 'm-zero' },
+    { label: 'Delivered', html: o => minus(o.Dispatched), r: true },
+    { label: 'Kitchen Pull-out', html: o => minus(o.Kitchen), r: true },
+    { label: 'Damaged / expired', html: o => minus(o.Loss), r: true },
+    { label: 'Adjustments', html: o => signed(o.Adjust), r: true },
+    { label: r.current ? 'Ending (now)' : 'Ending', html: o => '<b>' + qty(o.Ending) + '</b>', r: true },
+  ];
+  if (withCount) {
+    if (rows.some(o => num(o.AfterMonthEnd))) cols.push({ label: 'After month end', html: o => signed(o.AfterMonthEnd), r: true });
+    cols.push({ label: 'Expected at count', html: o => '<b>' + qty(o.Expected) + '</b>', r: true });
+    cols.push({ label: 'Physical', html: o => o.Physical === null || o.Physical === undefined ? '<span class="muted">—</span>' : qty(o.Physical), r: true });
+    cols.push({ label: 'Variance', html: o => o.Variance === null || o.Variance === undefined ? '<span class="muted">—</span>'
+      : o.Variance ? '<b style="color:' + (o.Variance > 0 ? 'var(--ok)' : 'var(--bad)') + '">' + signed(o.Variance) + '</b>' : '<span class="badge ok">Tally</span>', r: true });
+  }
+  const t = { Beginning: tot('Beginning'), In: tot('In'), Returns: tot('Returns'), Dispatched: tot('Dispatched'), Kitchen: tot('Kitchen'), Loss: tot('Loss'), Adjust: tot('Adjust'), Ending: tot('Ending') };
+  box.innerHTML =
+    '<div class="month-sum">' +
+      '<div><span>Beginning</span><b>' + qty(t.Beginning) + '</b></div>' +
+      '<div><span>Stocked in</span><b>+' + qty(t.In + t.Returns) + '</b></div>' +
+      '<div><span>Delivered</span><b>−' + qty(t.Dispatched) + '</b></div>' +
+      '<div><span>Kitchen Pull-out</span><b>−' + qty(t.Kitchen) + '</b></div>' +
+      '<div><span>Damaged / expired</span><b>−' + qty(t.Loss) + '</b></div>' +
+      '<div class="end"><span>' + (r.current ? 'Ending (now)' : 'Ending') + '</span><b>' + qty(t.Ending) + '</b></div>' +
+    '</div>' +
+    '<p class="small muted">' + esc(r.label) + ' · Beginning + Stocked in + Returns − Delivered − Kitchen Pull-outs − Damaged/expired ± Adjustments = Ending' +
+      (withCount ? '. <b>Expected at count</b> is the system stock when this count started; the physical count is compared with it.' : '') +
+      ' All figures come from Stock Movements.</p>' +
+    '<div class="row" style="margin-bottom:10px"><button type="button" class="btn sm" data-export>📄 Excel / Print</button></div>' +
+    tableHtml(cols, rows, { empty: 'No stock or movements in ' + r.label + '.' });
+  box.querySelector('[data-export]').onclick = async e => {
+    const b = e.currentTarget;
+    b.disabled = true; b.textContent = 'Creating sheet…';
+    try {
+      const x = await call('monthReportSheet', withCount ? { countId: r.countId } : { period: r.period });
+      b.outerHTML = '<span class="report-links inline"><a class="btn sm primary" target="_blank" href="' + esc(x.xlsx || x.url) + '">⬇ Excel</a>' +
+        (x.pdf ? '<a class="btn sm" target="_blank" href="' + esc(x.pdf) + '">🖨 Print</a>' : '') +
+        '<a class="btn sm ghost" target="_blank" href="' + esc(x.url) + '">Google Sheets ↗</a></span>';
+    } catch (err) { toast(err.message, 'bad'); b.disabled = false; b.textContent = '📄 Excel / Print'; }
+  };
+}
+
+/** Monthly report for any month (without a count). */
+function openMonthReport(period) {
+  const m = openModal({ title: 'Monthly stock report', wide: true,
+    body: '<div class="row" style="margin-bottom:12px"><label class="row small">Month ' + inputHtml('mr-period', period, 'type="month" style="width:auto"') + '</label></div><div id="mr-body"></div>' });
+  const body = m.el.querySelector('#mr-body');
+  const load = async () => {
+    body.innerHTML = loadingHtml();
+    try { renderMonthReport(body, await call('monthReport', { period: val(m.el, 'mr-period') }), null); }
+    catch (e) { body.innerHTML = '<div class="alert bad">' + esc(e.message) + '</div>'; }
+  };
+  m.el.querySelector('#mr-period').onchange = load;
+  load();
+}
+
+/* ---------------- Products ---------------- */
+
+VIEWS.products = async function (v, params) {
+  if (can('master.edit')) topAction('Add product', () => productForm(null));
+  if (canLinkBarcode()) {   // icon stays visible on phones, where top-bar labels are hidden
+    const tb = document.createElement('button');
+    tb.className = 'btn';
+    tb.innerHTML = '<span>📷</span><span class="lbl">Tag by scanning</span>';
+    tb.title = 'Tag barcodes by scanning';
+    tb.onclick = () => tagByScanning(rows, render);
+    document.getElementById('top-actions').appendChild(tb);
+  }
+  v.innerHTML = '<div class="toolbar"><input type="search" id="p-q" placeholder="Search name, SKU, brand, barcode…" style="flex:1;max-width:340px">' +
+    groupFilterHtml('p') +
+    selectHtml('p-act', [['', 'Active & inactive'], ['1', 'Active only'], ['0', 'Inactive only']], '') +
+    selectHtml('p-bc', [['', 'All barcodes'], ['none', 'Without barcode'], ['has', 'With barcode']], '') +
+    (canSetSku() ? '<button class="btn" id="p-missing" style="display:none"></button>' : '') +
+    '<span class="small muted" id="p-count"></span></div><div id="p-list"></div>';
+  const missBtn = v.querySelector('#p-missing');
+  if (missBtn) missBtn.onclick = missingSkuReview;
+  const list = v.querySelector('#p-list');
+  let rows = [];
+  const render = () => {
+    const q = val(v, 'p-q').toLowerCase(), act = val(v, 'p-act');
+    const f = rows.filter(p => (!q || [p.SKU, p.SupplierCode, p.Name, p.Brand, p.Category, p.Subcategory, p.Storage, p.Tags, p.PackSize, p.Barcode, p.Dosage]
+      .join(' ').toLowerCase().indexOf(q) !== -1) && matchGroups(v, 'p', p) && (!act || (act === '1') === !!p.Active) &&
+      (!val(v, 'p-bc') || (val(v, 'p-bc') === 'has') === !!String(p.Barcode || '').trim()));
+    v.querySelector('#p-count').textContent = rows.length ? f.length + ' of ' + rows.length + ' products' : '';
+    list.innerHTML = tableHtml([
+      { label: 'SKU', cls: 'mono', html: p => skuText(p.SKU) +
+        (p.SupplierCode && !sameText(p.SupplierCode, p.SKU) ? '<div class="small muted">Supplier ' + esc(p.SupplierCode) + '</div>' : '') },
+      { label: 'Name', html: p => '<b>' + esc(p.Name) + '</b>' + (p.Brand ? '<br><span class="muted">' + esc(p.Brand) + '</span>' : '') },
+      { label: 'Group', html: p => (p.Category ? esc(p.Category) : '<span class="muted">—</span>') +
+        (p.Subcategory ? '<div class="small muted">' + esc(p.Subcategory) + '</div>' : '') },
+      { label: 'Barcode', cls: 'bc-cell', html: p => {
+        const bcs = String(p.Barcode || '').split(/[,;|]+/).map(x => x.trim()).filter(String);
+        return (bcs.length ? bcs.map(b => '<div class="mono">' + esc(b) + '</div>').join('') : '<span class="badge warn">None</span>') +
+          (canLinkBarcode() ? '<div style="margin-top:6px"><button class="btn sm' + (bcs.length ? '' : ' primary') + '" data-tag="' + esc(p.SKU) + '">📷 ' + (bcs.length ? 'Add barcode' : 'Tag barcode') + '</button></div>' : '');
+      } },
+      { label: 'Storage', cls: 'm-hide', html: p => p.Storage ? esc(p.Storage) : '<span class="muted">—</span>' },
+      { label: 'Tags', cls: 'm-hide', html: p => tagBadges(p.Tags) },
+      { label: 'Unit', html: p => esc(p.Unit) + (p.PackSize ? ' <span class="muted">· ' + esc(p.PackSize) + '</span>' : ''), cls: 'nowrap m-hide' },
+      { label: 'Price', html: p => num(p.UnitPrice) ? money(p.UnitPrice) : '<span class="badge warn">No price</span>', r: true },
+      { label: 'Reorder level', html: p => qty(p.ReorderLevel), r: true, cls: 'm-hide' },
+      { label: 'Status', html: p => p.Active ? '<span class="badge ok">Active</span>' : '<span class="badge">Inactive</span>' },
+      { label: '', cls: 'nowrap', html: p =>
+        (canSetSku() && !can('master.edit') ? '<button class="btn sm' + (isInternalKey(p.SKU) ? ' primary' : '') + '" data-sku="' + esc(p.SKU) + '">' +
+          (isInternalKey(p.SKU) ? 'Add SKU' : 'Change SKU') + '</button>' : '') +
+        (can('master.edit') ? '<button class="btn sm danger" data-del="' + esc(p.SKU) + '" title="Delete product">Delete</button>' : '') },
+    ], f, { click: canSetSku(), empty: 'No products yet. Add your first product.' });
+    // Admin edits the whole product; inventory personnel can only add / change the SKU
+    if (can('master.edit')) bindRows(list, f, p => productForm(p));
+    else if (canSetSku()) bindRows(list, f, p => skuForm(p));
+    list.querySelectorAll('[data-sku]').forEach(b => b.onclick = () => skuForm(f.find(p => p.SKU === b.dataset.sku)));
+    list.querySelectorAll('[data-del]').forEach(b => b.onclick = () => confirmDeleteProduct(f.find(p => p.SKU === b.dataset.del)));
+    list.querySelectorAll('[data-tag]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      tagProductBarcode(f.find(p => String(p.SKU) === b.dataset.tag), rows, render);
+    });
+  };
+  const load = async () => {
+    rows = await getMaster('products', true);
+    fillGroupFilters(v, 'p', rows);
+    const missing = rows.filter(r => isInternalKey(r.SKU)).length;
+    if (missBtn) {
+      missBtn.style.display = missing ? '' : 'none';
+      missBtn.innerHTML = '<span class="badge warn">' + missing + '</span> Without SKU: review &amp; add';
+    }
+    render();
+  };
+  v.querySelector('#p-q').oninput = debounce(render, 200);
+  ['p-cat', 'p-store', 'p-tag', 'p-act', 'p-bc'].forEach(id => v.querySelector('#' + id).onchange = render);
+  if (params && params.bc) v.querySelector('#p-bc').value = params.bc;   // e.g. dashboard "Tag barcodes" -> Without barcode
+  S.refresh = load;
+  await load();
+};
+
+/** Category / Storage / Tag choices for the product form (Lists tab + values already used). */
+async function productChoices() {
+  if (S.cache.productChoices) return S.cache.productChoices;
+  try {
+    S.cache.productChoices = await call('productOptions');
+  } catch (e) {
+    // Older server code: fall back to what is already in Products
+    const rows = S.cache.products || [];
+    const subs = {};
+    rows.forEach(r => { if (r.Subcategory) (subs[r.Category || ''] = subs[r.Category || ''] || []).push(r.Subcategory); });
+    S.cache.productChoices = {
+      categories: uniqSorted(rows.map(r => r.Category)), subcategories: subs,
+      storage: uniqSorted(['Dry', 'Chilled', 'Frozen'].concat(rows.map(r => r.Storage))),
+      tags: uniqSorted([].concat.apply([], rows.map(r => splitTags(r.Tags)))),
+    };
+  }
+  return S.cache.productChoices;
+}
+
+function datalistHtml(id, values) {
+  return '<datalist id="' + id + '">' + (values || []).map(x => '<option value="' + esc(x) + '">').join('') + '</datalist>';
+}
+
+async function productForm(p, opts) {
+  opts = opts || {};   // { prefill: {Barcode, Name}, onSaved(product), onCancel() } (used when adding from a scanned barcode)
+  const isNew = !p;
+  p = p || Object.assign({ Active: true, Unit: 'pc' }, opts.prefill || {});
+  let settled = false;
+  const cancelled = () => { if (!settled) { settled = true; if (opts.onCancel) opts.onCancel(); } };
+  const ch = await productChoices();
+  const subsFor = cat => uniqSorted((ch.subcategories[String(cat || '').trim()] || []).concat(ch.subcategories[''] || []));
+  const storage = ch.storage.slice();
+  if (p.Storage && !storage.some(s => sameText(s, p.Storage))) storage.push(p.Storage);
+  // "Missing code" and "No price" are set automatically by the server, so they are not tick-boxes
+  const mine = splitTags(p.Tags).filter(t => !isAutoTag(t));
+  const allTags = ch.tags.filter(t => !isAutoTag(t));
+  mine.forEach(t => { if (!allTags.some(x => sameText(x, t))) allTags.push(t); });
+  const missingCode = !isNew && isInternalKey(p.SKU);
+  const code = isNew ? '' : (p.Code !== undefined ? p.Code : (missingCode ? '' : p.SKU));   // the real item code ('' if none yet)
+  const tagPick = allTags.length
+    ? '<div class="tag-pick">' + allTags.map(t => '<label><input type="checkbox" data-tag="' + esc(t) + '"' +
+        (mine.some(x => sameText(x, t)) ? ' checked' : '') + '>' + esc(t) + '</label>').join('') + '</div>'
+    : '';
+  openModal({
+    title: isNew ? (opts.prefill && opts.prefill.Barcode ? 'New product · barcode ' + opts.prefill.Barcode : 'Add product') : 'Edit ' + p.Name,
+    body: (opts.prefill && opts.prefill.Barcode ? '<div class="alert info">This barcode is not in the system yet. Fill in the product details and save: ' +
+        'the barcode is saved with it, so the next scan finds this product.</div>' : '') +
+      (missingCode ? '<div class="alert warn"><b>Missing SKU.</b> This product has no SKU yet. ' +
+        'Type it, or press <b>Suggest</b> and check the code, then save. Its stock and order history stay with it.</div>' : '') +
+      '<div class="form-grid">' +
+      '<div class="field"><span>SKU / item code' + (isNew || missingCode ? '' : ' <span class="hint">(changing it also updates stock & order history)</span>') +
+        '</span><div class="row">' + inputHtml('pf-sku', code, 'style="flex:1;min-width:0" autocomplete="off"' +
+        (missingCode || isNew ? ' placeholder="Blank = no SKU yet"' : '')) +
+        '<button type="button" class="btn sm" id="pf-suggest" title="Suggest a SKU from the product name">Suggest</button></div></div>' +
+      field('Product name', inputHtml('pf-name', p.Name)) +
+      field('Brand', inputHtml('pf-brand', p.Brand)) +
+      field('Category', inputHtml('pf-cat', p.Category, 'list="dl-cat" autocomplete="off" placeholder="Pick or type a new one"')) +
+      field('Subcategory', inputHtml('pf-sub', p.Subcategory, 'list="dl-sub" autocomplete="off"'), '(optional)') +
+      field('Storage', selectHtml('pf-store', [['', '—']].concat(storage), p.Storage || '')) +
+      field('Pack size', inputHtml('pf-pack', p.PackSize, 'placeholder="e.g. 500g, 1L, 6 x 1L"')) +
+      field('Unit', inputHtml('pf-unit', p.Unit, 'placeholder="pc, box, kg, btl"')) +
+      '<div class="field"><span>Content per unit <span class="hint">' + esc(p.Content && p.Content.source !== 'set'
+        ? '(blank = auto: ' + p.Content.label + ' from ' + p.Content.source + ')' : '(e.g. 750 ml per bottle, 1 kg per pack)') + '</span></span>' +
+        '<div class="row" style="flex-wrap:nowrap">' + inputHtml('pf-cq', p.ContentQty, 'type="number" step="any" min="0" style="flex:1;min-width:0" placeholder="' + (p.Content && p.Content.source !== 'set' ? 'auto' : 'amount') + '"') +
+        '<select id="pf-cu" style="width:auto">' + ['mass', 'volume', 'count'].map(dim => '<optgroup label="' + dim + '">' +
+          (U().choices[dim] || []).map(k => '<option value="' + k + '"' + (unitKey(p.ContentUnit) === k ? ' selected' : '') + '>' + esc(unitLabel(k)) + '</option>').join('') + '</optgroup>').join('') +
+        '</select></div></div>' +
+      field('Unit price', inputHtml('pf-price', p.UnitPrice, 'type="number" step="0.01" min="0"'), S.boot.settings.vatInclusive ? '(VAT inclusive)' : '(VAT exclusive)') +
+      field('SRP', inputHtml('pf-srp', p.SRP, 'type="number" step="0.01" min="0"'), '(optional)') +
+      '<div class="field"><span>Barcode <span class="hint">several? separate with commas</span></span><div class="row" style="flex-wrap:nowrap;gap:6px">' +
+        inputHtml('pf-barcode', p.Barcode) + scanBtnHtml('pf-scan', 'Scan') + '</div></div>' +
+      field('Reorder level', inputHtml('pf-reorder', p.ReorderLevel, 'type="number" step="any" min="0"')) +
+      field('Supplier code', inputHtml('pf-supcode', p.SupplierCode), '(manufacturer\'s item code)') +
+      field('Pieces per carton', inputHtml('pf-ppc', p.PiecesPerCase, 'type="number" step="1" min="0"')) +
+      field('Dosage', inputHtml('pf-dosage', p.Dosage, 'placeholder="g/kg mix, e.g. 60/70"')) +
+      '</div>' +
+      '<div class="field"><span>Tags <span class="hint">(tick all that apply)</span></span>' + tagPick +
+        inputHtml('pf-newtags', '', 'placeholder="Add new tag(s), separated by commas"') + '</div>' +
+      datalistHtml('dl-cat', ch.categories) + datalistHtml('dl-sub', subsFor(p.Category)) +
+      checkHtml('pf-active', 'Active (can be ordered and received)', p.Active),
+    onOpen: el => {
+      el.closest('.modal-wrap').querySelector('[data-close]').addEventListener('click', cancelled);
+      if (opts.prefill) el.closest('.modal-wrap').style.zIndex = 165;   // above the scanner window it was opened from
+      if (isNew && opts.prefill) setTimeout(() => { const n = el.querySelector('#pf-name'); if (n) n.focus(); }, 60);
+      el.querySelector('#pf-scan').onclick = () => openScanner({
+        title: 'Scan product barcode', continuous: false, preferPhoto: true,
+        hint: 'Scan the barcode on the product. It is added to the Barcode field; save the product to keep it.',
+        onScan: code => {
+          const inp = el.querySelector('#pf-barcode');
+          const other = findProductByCode((S.cache.products || []).filter(x => String(x.SKU) !== String(p.SKU || '')), code);
+          if (other && productBarcodes(other).some(b => barcodeKeys(code).indexOf(b) !== -1)) {
+            return { ok: false, text: 'This barcode already belongs to ' + other.Name + '.' };
+          }
+          const cur = inp.value.split(/[,;|]+/).map(x => x.trim()).filter(String);
+          if (!cur.some(c => barcodeKeys(c)[0] === barcodeKeys(code)[0])) cur.push(code);
+          inp.value = cur.join(', ');
+          return { ok: true, text: 'Barcode added: ' + code };
+        },
+      });
+      // Suggested SKU (first letter of each word of the name + number): fills the field, the user checks it and saves
+      el.querySelector('#pf-suggest').onclick = async () => {
+        const b = el.querySelector('#pf-suggest');
+        b.disabled = true;
+        try {
+          // uses the category and brand as typed in the form right now
+          if (!val(el, 'pf-name').trim()) throw new Error('Type the product name first: the SKU is made from it.');
+          const r = await call('suggestSkus', { draft: { Name: val(el, 'pf-name') } });
+          if (r && r.Suggested) { el.querySelector('#pf-sku').value = r.Suggested; toast('Suggested ' + r.Suggested + '. Check it, then Save.', 'ok'); }
+        } catch (e) { toast(e.message, 'bad'); }
+        b.disabled = false;
+      };
+      // Subcategory suggestions follow the chosen category
+      el.querySelector('#pf-cat').addEventListener('change', () => {
+        el.querySelector('#dl-sub').innerHTML = subsFor(val(el, 'pf-cat')).map(x => '<option value="' + esc(x) + '">').join('');
+      });
+    },
+    actions: (isNew ? [] : [{ label: 'Delete', cls: 'danger', onClick: async (_, close) => { close(); confirmDeleteProduct(p); } }])
+      .concat([{ label: 'Cancel', onClick: async () => { cancelled(); } }, { label: 'Save', cls: 'primary', onClick: async el => {
+        // Reuse the existing spelling of a category, so "cheese" and "Cheese" don't become two groups
+        const cat = val(el, 'pf-cat');
+        const known = ch.categories.find(c => sameText(c, cat));
+        const tags = Array.prototype.map.call(el.querySelectorAll('[data-tag]:checked'), x => x.dataset.tag)
+          .concat(splitTags(val(el, 'pf-newtags')).map(t => allTags.find(x => sameText(x, t)) || t));
+        const res = await call('saveProduct', {
+          isNew: isNew, SKU: isNew ? val(el, 'pf-sku') : p.SKU, NewSKU: isNew ? '' : val(el, 'pf-sku'),
+          Name: val(el, 'pf-name'), Category: known || cat, Unit: val(el, 'pf-unit'),
+          UnitPrice: val(el, 'pf-price'), ReorderLevel: val(el, 'pf-reorder'), Active: val(el, 'pf-active'),
+          Brand: val(el, 'pf-brand'), PackSize: val(el, 'pf-pack'), SRP: val(el, 'pf-srp'), Barcode: val(el, 'pf-barcode'),
+          Subcategory: val(el, 'pf-sub'), Storage: val(el, 'pf-store'), Tags: splitTags(tags.join(',')).join(', '),
+          SupplierCode: val(el, 'pf-supcode'), PiecesPerCase: val(el, 'pf-ppc'), Dosage: val(el, 'pf-dosage'),
+          ContentQty: val(el, 'pf-cq'), ContentUnit: val(el, 'pf-cu'),
+        });
+        S.cache.products = null;
+        S.cache.productChoices = null;   // new category / tag shows up next time
+        toast(res && res.codeAdded ? 'Code ' + res.Code + ' added to ' + val(el, 'pf-name') + '.'
+          : res && res.renamedFrom ? 'Code changed: ' + res.renamedFrom + ' → ' + res.Code + '. Stock and order history moved with it.'
+          : 'Product saved' + (res && res.Code ? ' (' + res.Code + ')' : ' (no code yet)') + '.', 'ok');
+        if (opts.onSaved && !settled) {
+          settled = true;
+          let saved = null;
+          try { saved = (await getMaster('products', true)).find(x => String(x.SKU) === String(res && res.SKU)) || null; } catch (e) { /* list reloads later */ }
+          opts.onSaved(saved);
+        }
+        if (S.refresh) S.refresh();
+      } }]),
+  });
+}
+
+function confirmDeleteProduct(p) {
+  if (!p) return;
+  openModal({
+    title: 'Delete product?',
+    body: '<p>Permanently delete <b>' + esc(p.Name) + '</b>' + (isInternalKey(p.SKU) ? '' : ' <span class="mono">(' + esc(p.SKU) + ')</span>') + '?</p>' +
+      '<div class="alert warn">This is only allowed for products that were never used. If it already has stock, receiving, orders or counts, ' +
+      'the system will keep it, and you can set it to <b>Inactive</b> instead so it no longer appears in new orders or receiving.</div>',
+    actions: [{ label: 'Keep product' }, { label: 'Delete permanently', cls: 'primary', onClick: async () => {
+      try {
+        await call('deleteProduct', { SKU: p.SKU });
+      } catch (e) {
+        // Has history: offer to deactivate instead of a dead end
+        openModal({
+          title: 'Cannot delete ' + p.Name,
+          body: '<div class="alert bad">' + esc(e.message) + '</div>',
+          actions: [{ label: 'Close' }].concat(p.Active ? [{ label: 'Set to Inactive', cls: 'primary', onClick: async () => {
+            await call('saveProduct', {
+              isNew: false, SKU: p.SKU, Name: p.Name, Category: p.Category, Unit: p.Unit,
+              UnitPrice: p.UnitPrice, ReorderLevel: p.ReorderLevel, Active: false,
+            });
+            S.cache.products = null;
+            toast(p.Name + ' set to Inactive.', 'ok');
+            if (S.refresh) S.refresh();
+          } }] : []),
+        });
+        return;
+      }
+      S.cache.products = null;
+      toast(p.Name + ' deleted.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+}
+
+/* ---------------- SKUs: add a missing one / change one (inventory personnel) ---------------- */
+
+function canSetSku() { return can('product.code') || can('master.edit'); }
+
+function afterSkuSaved(msg) {
+  S.cache.products = null;
+  S.cache.stock = null;
+  toast(msg, 'ok');
+  if (S.refresh) S.refresh();
+}
+
+/** One product: type a SKU, or press Suggest and confirm. p = { SKU: key, Code, Name, Category, Brand }. */
+function skuForm(p) {
+  const code = p.Code !== undefined ? p.Code : (isInternalKey(p.SKU) ? '' : p.SKU);
+  openModal({
+    title: (code ? 'Change SKU: ' : 'Add SKU: ') + p.Name,
+    body: (code ? '' : '<div class="alert warn">This product has no SKU yet. Type it, or press <b>Suggest</b> and check the code before saving.</div>') +
+      '<div class="kv"><div><span>Product</span><b>' + esc(p.Name) + '</b></div>' +
+      '<div><span>Group</span><b>' + (groupLine(p) || '—') + '</b></div>' +
+      (p.Brand ? '<div><span>Brand</span><b>' + esc(p.Brand) + '</b></div>' : '') + '</div><hr class="sep">' +
+      '<div class="field"><span>SKU</span><div class="row">' +
+      inputHtml('sf-sku', code, 'style="flex:1" placeholder="Type the SKU" autocomplete="off"') +
+      '<button type="button" class="btn" id="sf-suggest">Suggest</button></div>' +
+      '<span class="hint" id="sf-hint">' + (code ? 'Changing it also moves the stock and order history to the new SKU.' : '') + '</span></div>',
+    onOpen: el => {
+      el.querySelector('#sf-suggest').onclick = async () => {
+        const b = el.querySelector('#sf-suggest');
+        b.disabled = true;
+        try {
+          const r = await call('suggestSkus', { skus: [p.SKU] });
+          if (r && r[0]) {
+            el.querySelector('#sf-sku').value = r[0].Suggested;
+            el.querySelector('#sf-hint').textContent = 'Suggested: first letter of each word of the name + the next running number. Check it, edit if needed, then Save.';
+          }
+        } catch (e) { toast(e.message, 'bad'); }
+        b.disabled = false;
+      };
+    },
+    actions: [{ label: 'Cancel' }, { label: 'Save SKU', cls: 'primary', onClick: async el => {
+      const v = val(el, 'sf-sku');
+      if (!v) throw new Error('Type a SKU or press Suggest.');
+      await call('setProductCodes', { codes: [{ SKU: p.SKU, Code: v }] });
+      afterSkuSaved('SKU ' + v.toUpperCase() + ' saved for ' + p.Name + '.');
+    } }],
+  });
+}
+
+/** Every product without a SKU, each with a suggested code: tick the ones that are right (edit any), save together. */
+async function missingSkuReview() {
+  const m = openModal({ title: 'Products without a SKU', wide: true, body: loadingHtml() });
+  let rows;
+  try { rows = await call('suggestSkus', {}); } catch (e) { m.setBody('<div class="alert bad">' + esc(e.message) + '</div>'); return; }
+  if (!rows.length) { m.setBody('<div class="alert ok">Every product has a SKU.</div>'); m.setActions([{ label: 'Close' }]); return; }
+  m.setBody('<p class="small muted">Each product has a <b>suggested SKU</b> (category + brand + number). ' +
+    'Untick any you don\'t want to save yet, edit any code, then press <b>Save ticked</b>.</p>' +
+    '<label class="check" style="margin:0 0 10px"><input type="checkbox" id="ms-all" checked><span>Tick / untick all</span></label>' +
+    tableHtml([
+      { label: '', html: () => '<input type="checkbox" class="ms-on" checked>' },
+      { label: 'Product', html: r => '<b>' + esc(r.Name) + '</b>' + (r.Active ? '' : ' <span class="badge">Inactive</span>') +
+        '<div class="small muted">' + [esc(r.Category), esc(r.Brand)].filter(Boolean).join(' · ') + '</div>' },
+      { label: 'SKU to save', html: r => '<input class="ms-sku mono" value="' + esc(r.Suggested) + '" style="min-width:150px">' },
+    ], rows));
+  const el = m.el;
+  const boxes = () => Array.prototype.slice.call(el.querySelectorAll('tr[data-i]'));
+  const allBox = el.querySelector('#ms-all');
+  if (allBox) allBox.onchange = () => boxes().forEach(tr => { tr.querySelector('.ms-on').checked = allBox.checked; });
+  m.setActions([{ label: 'Cancel' }, { label: 'Save ticked', cls: 'primary', onClick: async () => {
+    const codes = boxes().filter(tr => tr.querySelector('.ms-on').checked)
+      .map(tr => ({ SKU: rows[Number(tr.dataset.i)].SKU, Code: tr.querySelector('.ms-sku').value.trim() }))
+      .filter(c => c.Code);
+    if (!codes.length) throw new Error('Tick at least one product.');
+    const r = await call('setProductCodes', { codes: codes });
+    afterSkuSaved(r.changed + ' SKU(s) saved.');
+  } }]);
+}
+
+/* ---------------- Clients ---------------- */
+
+VIEWS.clients = async function (v) {
+  if (can('master.edit')) topAction('Add client', () => clientForm(null));
+  v.innerHTML = '<div class="toolbar"><input type="search" id="c-q" placeholder="Search clients…" style="flex:1;max-width:340px"></div><div id="c-list"></div>';
+  const list = v.querySelector('#c-list');
+  let rows = [];
+  const render = () => {
+    const q = val(v, 'c-q').toLowerCase();
+    const f = rows.filter(c => !q || (c.ClientID + ' ' + c.Name + ' ' + c.ContactPerson + ' ' + c.Email).toLowerCase().indexOf(q) !== -1);
+    list.innerHTML = tableHtml([
+      { label: 'ID', key: 'ClientID', cls: 'mono' },
+      { label: 'Client', html: c => '<b>' + esc(c.Name) + '</b><div class="small muted">' + esc(c.Address) + '</div>' },
+      { label: 'Contact', html: c => esc(c.ContactPerson) + '<div class="small muted">' + esc([c.Phone, c.Email].filter(Boolean).join(' · ')) + '</div>' },
+      { label: 'Terms', html: c => num(c.TermsDays) > 0 ? esc(c.PaymentTerms) : '<span class="badge">COD / no terms</span>' },
+      { label: 'Credit limit', html: c => num(c.CreditLimit) ? money(c.CreditLimit) : '—', r: true },
+      { label: 'Outstanding', html: c => c.Outstanding > 0 ? '<span class="badge warn">' + money(c.Outstanding) + '</span>' : '—', r: true },
+      { label: 'Status', html: c => c.Active ? '<span class="badge ok">Active</span>' : '<span class="badge">Inactive</span>' },
+    ], f, { click: can('master.edit'), empty: 'No clients yet.' });
+    if (can('master.edit')) bindRows(list, f, c => clientForm(c));
+  };
+  const load = async () => { rows = await getMaster('clients', true); render(); };
+  v.querySelector('#c-q').oninput = debounce(render, 200);
+  S.refresh = load;
+  await load();
+};
+
+function clientForm(c) {
+  const isNew = !c;
+  c = c || { Active: true, TermsDays: 0 };
+  openModal({
+    title: isNew ? 'Add client' : 'Edit ' + c.Name,
+    body: '<div class="form-grid">' +
+      field('Client / company name', inputHtml('cf-name', c.Name)) +
+      field('Contact person', inputHtml('cf-contact', c.ContactPerson)) +
+      field('Phone', inputHtml('cf-phone', c.Phone)) +
+      field('Email', inputHtml('cf-email', c.Email, 'type="email"'), '(for quotations & notices)') +
+      field('TIN', inputHtml('cf-tin', c.TIN)) +
+      field('Payment terms label', inputHtml('cf-terms', c.PaymentTerms, 'placeholder="COD, Net 30…"')) +
+      field('Terms (days)', inputHtml('cf-days', c.TermsDays, 'type="number" min="0"'), '0 = must pay before delivery') +
+      field('Credit limit', inputHtml('cf-limit', c.CreditLimit, 'type="number" min="0" step="0.01"'), '0 = no limit') +
+      '</div>' + field('Delivery address', '<textarea id="cf-addr">' + esc(c.Address) + '</textarea>') +
+      checkHtml('cf-active', 'Active', c.Active),
+    actions: [{ label: 'Cancel' }, { label: 'Save', cls: 'primary', onClick: async el => {
+      await call('saveClient', {
+        ClientID: c.ClientID, Name: val(el, 'cf-name'), ContactPerson: val(el, 'cf-contact'), Phone: val(el, 'cf-phone'),
+        Email: val(el, 'cf-email'), TIN: val(el, 'cf-tin'), PaymentTerms: val(el, 'cf-terms'), TermsDays: val(el, 'cf-days'),
+        CreditLimit: val(el, 'cf-limit'), Address: val(el, 'cf-addr'), Active: val(el, 'cf-active'),
+      });
+      toast('Client saved.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+}
+
+/* ---------------- Suppliers ---------------- */
+
+function canEditSupplier() { return can('supplier.edit') || can('master.edit'); }
+
+VIEWS.suppliers = async function (v) {
+  if (canEditSupplier()) topAction('Register supplier', () => supplierForm(null));
+  v.innerHTML = '<div class="toolbar"><input type="search" id="s-q" placeholder="Search supplier, contact, products…" style="flex:1;max-width:340px">' +
+    selectHtml('s-act', [['', 'Active & inactive'], ['1', 'Active only'], ['0', 'Inactive only']], '1') +
+    '<span class="small muted" id="s-count"></span></div><div id="s-note"></div><div id="s-list"></div>';
+  const list = v.querySelector('#s-list');
+  let rows = [];
+  const render = () => {
+    const q = val(v, 's-q').toLowerCase(), act = val(v, 's-act');
+    const f = rows.filter(s => (!q || [s.SupplierID, s.Name, s.ContactPerson, s.Email, s.Phone, s.Products, s.TIN].join(' ').toLowerCase().indexOf(q) !== -1) &&
+      (!act || (act === '1') === !!s.Active));
+    v.querySelector('#s-count').textContent = rows.length ? f.length + ' of ' + rows.length + ' suppliers' : '';
+    const inc = rows.filter(s => s.Active && s.Incomplete).length;
+    v.querySelector('#s-note').innerHTML = inc && canEditSupplier()
+      ? '<div class="alert warn">' + inc + ' supplier' + (inc === 1 ? ' was' : 's were') + ' added by name only while recording incoming stock. Tap to add their contact details.</div>' : '';
+    list.innerHTML = tableHtml([
+      { label: 'ID', key: 'SupplierID', cls: 'mono' },
+      { label: 'Supplier', html: s => '<b>' + esc(s.Name) + '</b>' + (s.Incomplete ? ' <span class="badge warn">Details missing</span>' : '') +
+        (s.Products ? '<div class="small muted">' + esc(s.Products) + '</div>' : '') },
+      { label: 'Contact', html: s => (esc(s.ContactPerson) || '<span class="muted">—</span>') +
+        '<div class="small muted">' + [s.Phone ? '<a href="tel:' + esc(s.Phone) + '">' + esc(s.Phone) + '</a>' : '', s.Email ? '<a href="mailto:' + esc(s.Email) + '">' + esc(s.Email) + '</a>' : ''].filter(Boolean).join(' · ') + '</div>' },
+      { label: 'Terms', html: s => esc(s.PaymentTerms) || '<span class="muted">—</span>', cls: 'm-hide' },
+      { label: 'Deliveries', html: s => s.Deliveries ? s.Deliveries + (s.PendingDeliveries ? ' <span class="badge warn">' + s.PendingDeliveries + ' to check</span>' : '') +
+        '<div class="small muted">' + qty(s.QtyReceived) + ' units' + (s.LastDelivery ? ' · last ' + niceDate(s.LastDelivery) : '') + '</div>' : '<span class="muted">None yet</span>', r: true },
+      { label: 'Status', html: s => s.Active ? '<span class="badge ok">Active</span>' : '<span class="badge">Inactive</span>' },
+    ], f, { click: canEditSupplier(), empty: 'No suppliers yet. Register your first supplier.' });
+    if (canEditSupplier()) bindRows(list, f, s => supplierForm(s));
+  };
+  const load = async () => { rows = await call('listSuppliers'); render(); };
+  v.querySelector('#s-q').oninput = debounce(render, 200);
+  v.querySelector('#s-act').onchange = render;
+  S.refresh = load;
+  await load();
+};
+
+function supplierForm(s) {
+  const isNew = !s;
+  s = s || { Active: true };
+  openModal({
+    title: isNew ? 'Register supplier' : 'Edit ' + s.Name,
+    body: (!isNew && s.Deliveries ? '<div class="alert info">' + s.Deliveries + ' deliveries recorded' + (s.LastDelivery ? ', last on ' + niceDate(s.LastDelivery) : '') +
+        '. Renaming the supplier also renames it on those deliveries.</div>' : '') +
+      '<div class="form-grid">' +
+      field('Supplier / company name', inputHtml('sf-name', s.Name)) +
+      field('Contact person', inputHtml('sf-contact', s.ContactPerson)) +
+      field('Phone', inputHtml('sf-phone', s.Phone, 'type="tel"')) +
+      field('Email', inputHtml('sf-email', s.Email, 'type="email"')) +
+      field('TIN', inputHtml('sf-tin', s.TIN)) +
+      field('Payment terms', inputHtml('sf-terms', s.PaymentTerms, 'placeholder="e.g. COD, Net 30, 50% down"')) +
+      '</div>' +
+      field('Products supplied', inputHtml('sf-products', s.Products, 'placeholder="e.g. Pasta, tomato products (Barilla, Mutti)"')) +
+      field('Address', '<textarea id="sf-addr">' + esc(s.Address) + '</textarea>') +
+      field('Notes', '<textarea id="sf-notes" placeholder="Delivery days, minimum order, account manager…">' + esc(s.Notes) + '</textarea>') +
+      checkHtml('sf-active', 'Active (shown when recording incoming stock)', s.Active),
+    actions: [{ label: 'Cancel' }, { label: isNew ? 'Register' : 'Save', cls: 'primary', onClick: async el => {
+      const r = await call('saveSupplier', {
+        SupplierID: s.SupplierID, Name: val(el, 'sf-name'), ContactPerson: val(el, 'sf-contact'), Phone: val(el, 'sf-phone'),
+        Email: val(el, 'sf-email'), TIN: val(el, 'sf-tin'), PaymentTerms: val(el, 'sf-terms'), Products: val(el, 'sf-products'),
+        Address: val(el, 'sf-addr'), Notes: val(el, 'sf-notes'), Active: val(el, 'sf-active'),
+      });
+      toast((isNew ? 'Supplier registered: ' + r.SupplierID : 'Supplier saved') + (r.renamed ? ' · renamed on ' + r.renamed + ' deliveries' : '') + '.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+}
+
+/* ---------------- Users & roles ---------------- */
+
+VIEWS.users = async function (v) {
+  topAction('Add Google account', () => userForm(null));
+  v.innerHTML = '<div class="alert info">People sign in with their <b>Google account</b>. Add each person\'s Google email and their <b>role</b>: ' +
+    'only active emails listed here can open Alimentari. Everyone can view every page; the role decides which steps they can do. ' +
+    '<b>Admin, Operations Manager and General Manager</b> also have a personal <b>PIN</b> for locked steps (this page, Data Management, ' +
+    'DR &amp; SI approval, cancelling orders, credit overrides, disposing stock, posting counts). They create it the first time it is asked for. ' +
+    'Untick Active to stop an account signing in.</div>' +
+    '<div class="toolbar"><input type="search" id="u-q" placeholder="Search name, email, role…" style="flex:1;max-width:340px">' +
+    selectHtml('u-f', [['', 'All accounts'], ['ACTIVE', 'Active'], ['INACTIVE', 'Inactive'], ['NOEMAIL', 'Missing Google email'], ['LOCKED', 'PIN locked']], '') + '</div>' +
+    '<div id="u-list"></div><div id="u-matrix"></div>';
+  const list = v.querySelector('#u-list');
+  let rows = [];
+  const render = () => {
+    const q = val(v, 'u-q').toLowerCase(), f = val(v, 'u-f');
+    const shown = rows.filter(u => (!q || [u.Name, u.Email, u.LegacyUsername, S.boot.roles[u.Role] || u.Role].join(' ').toLowerCase().indexOf(q) !== -1) &&
+      (!f || (f === 'ACTIVE' && u.Active) || (f === 'INACTIVE' && !u.Active) || (f === 'NOEMAIL' && !u.Email) || (f === 'LOCKED' && u.PinLocked)));
+    list.innerHTML = tableHtml([
+      { label: 'Name', html: u => '<b>' + esc(u.Name) + '</b>' + (u.IsMe ? ' <span class="badge">You</span>' : '') },
+      { label: 'Google account', html: u => u.Email ? esc(u.Email)
+        : '<span class="badge warn">No email</span>' + (u.LegacyUsername ? ' <span class="small muted">old username ' + esc(u.LegacyUsername) + '</span>' : '') },
+      { label: 'Role', html: u => '<span class="badge maroon">' + esc(S.boot.roles[u.Role] || u.Role) + '</span>' },
+      { label: 'PIN', html: u => !u.PinRole ? '<span class="small muted">—</span>'
+        : (u.PinLocked ? '<span class="badge bad">Locked</span>' : (u.HasPin ? '<span class="badge ok">Set</span>' : '<span class="badge warn">Not created</span>')) },
+      { label: 'Last sign-in', html: u => niceDate(u.LastLoginAt) +
+        (u.Sessions ? '<div class="small muted">signed in on ' + u.Sessions + ' device' + (u.Sessions === 1 ? '' : 's') + '</div>' : ''), cls: 'nowrap' },
+      { label: 'Status', html: u => u.Active ? '<span class="badge ok">Active</span>' : '<span class="badge">Inactive</span>' },
+    ], shown, { click: true, empty: 'No accounts match.' });
+    bindRows(list, shown, u => userForm(u));
+  };
+  const load = async () => {
+    list.innerHTML = loadingHtml();
+    rows = await call('listUsers');
+    render();
+    renderAccessMatrix(v.querySelector('#u-matrix'), rows);
+  };
+  v.querySelector('#u-q').oninput = debounce(render, 200);
+  v.querySelector('#u-f').onchange = render;
+  S.refresh = load;
+  await load();
+};
+
+/* ---------------- Data Management (Admin) ---------------- */
+
+const DELETE_RULES = {
+  order: ['Order', 'SO-2611-0001', 'Allowed before Stock Out, or after the order is cancelled (its stock is already returned). Its PDFs and delivery photos go to Drive Trash.'],
+  receiving: ['Incoming stock', 'RCV-2611-0001', 'Only while "For checking" (not yet stocked in). Its damage photos go to Drive Trash.'],
+  client: ['Client', 'CL-0001', 'Only if the client has no orders. Otherwise edit the client and set it to Inactive.'],
+  count: ['Month-end / spot count', 'CNT-2611-0001', 'Only open counts. Posted counts have already adjusted stock.'],
+};
+
+VIEWS.datamgmt = async function (v) {
+  v.innerHTML =
+    '<div class="alert warn"><b>Admin, OM and GM only, with PIN.</b> Deleting removes records from the spreadsheet. Every deletion and reset is saved in the ' +
+    'deletion log below (and the AuditLog tab). Spreadsheet changes can still be undone with File → Version history; Drive files stay in Trash for 30 days.</div>' +
+    '<div class="grid grid-2">' +
+      '<div class="card"><h2>Delete a record</h2><div id="dm-del"></div></div>' +
+      '<div class="card"><h2>Records in the database</h2><div id="dm-counts"></div></div>' +
+    '</div>' +
+    '<div class="card"><h2>Reset data <span class="muted">start fresh</span></h2><div id="dm-reset"></div></div>' +
+    '<div class="card"><h2>Deletion log <span class="muted">latest 50</span></h2><div id="dm-log"></div></div>';
+
+  // --- delete one record
+  v.querySelector('#dm-del').innerHTML =
+    '<div class="form-grid">' +
+      field('What to delete', selectHtml('dm-kind', Object.keys(DELETE_RULES).map(k => [k, DELETE_RULES[k][0]]), 'order')) +
+      field('Record ID', inputHtml('dm-id', '', 'autocomplete="off"')) +
+    '</div>' +
+    field('Reason (saved in the log)', inputHtml('dm-reason', '', 'placeholder="e.g., test entry, duplicate, wrong client"')) +
+    '<div class="small muted" id="dm-rule"></div>' +
+    '<div class="row end" style="margin-top:12px"><button class="btn danger" id="dm-go">Delete record…</button></div>';
+  const kindEl = v.querySelector('#dm-kind');
+  const showRule = () => {
+    const r = DELETE_RULES[kindEl.value];
+    v.querySelector('#dm-rule').innerHTML = '<b>Rule:</b> ' + esc(r[2]);
+    v.querySelector('#dm-id').placeholder = 'e.g., ' + r[1];
+  };
+  kindEl.onchange = showRule;
+  showRule();
+  v.querySelector('#dm-go').onclick = () => {
+    const kind = val(v, 'dm-kind'), id = val(v, 'dm-id').toUpperCase(), reason = val(v, 'dm-reason');
+    if (!id || !reason) { toast('Enter the record ID and a reason.', 'bad'); return; }
+    openModal({
+      title: 'Delete ' + id + '?',
+      body: '<p>This permanently removes <b>' + esc(DELETE_RULES[kind][0].toLowerCase()) + ' ' + esc(id) + '</b> and its lines from the database.</p>' +
+        '<div class="alert warn">' + esc(DELETE_RULES[kind][2]) + '</div><p class="small muted">Reason: ' + esc(reason) + '</p>',
+      actions: [{ label: 'Keep it' }, { label: 'Delete', cls: 'primary', onClick: async () => {
+        const r = await call('deleteRecord', { kind: kind, id: id, reason: reason });
+        toast(r.message, 'ok');
+        v.querySelector('#dm-id').value = '';
+        v.querySelector('#dm-reason').value = '';
+        S.cache = {};
+        load();
+      } }],
+    });
+  };
+
+  // --- reset
+  v.querySelector('#dm-reset').innerHTML =
+    '<div class="form-grid">' +
+      field('What to clear', selectHtml('rs-scope', [
+        ['transactions', 'Transactions only (keep products & clients)'],
+        ['all', 'Everything: transactions + products & clients'],
+      ], 'transactions')) +
+      field('Type RESET to confirm', inputHtml('rs-confirm', '', 'autocomplete="off"')) +
+    '</div>' +
+    '<p class="small muted">Transactions = stock lots, incoming stock, movements, orders and counts. Settings, Users and the deletion log are always kept. ' +
+    'Numbering restarts (SO / RCV / LOT / CNT IDs; DR, SI and quotation numbers back to 1). Generated PDFs and photos move to Drive Trash.</p>' +
+    '<div class="row end"><button class="btn danger" id="rs-go">Reset data…</button></div>';
+  v.querySelector('#rs-go').onclick = () => {
+    if (val(v, 'rs-confirm') !== 'RESET') { toast('Type RESET in the box first.', 'bad'); return; }
+    const scope = val(v, 'rs-scope');
+    openModal({
+      title: 'Reset data?',
+      body: '<p>' + (scope === 'all'
+        ? 'This clears <b>all transactions, products and clients</b>.'
+        : 'This clears <b>all transactions</b>. Products and clients are kept.') + '</p>' +
+        '<div class="alert warn">This cannot be undone from the app.</div>',
+      actions: [{ label: 'Cancel' }, { label: 'Reset now', cls: 'primary', onClick: async () => {
+        const r = await call('adminReset', { scope: scope, confirm: 'RESET' });
+        toast(r.message, 'ok');
+        v.querySelector('#rs-confirm').value = '';
+        S.cache = {};
+        load();
+      } }],
+    });
+  };
+
+  const load = async () => {
+    const d = await call('dataSummary');
+    v.querySelector('#dm-counts').innerHTML = tableHtml([
+      { label: 'Tab', key: 'tab' },
+      { label: 'Rows', html: r => qty(r.rows), r: true },
+    ], d.counts);
+    v.querySelector('#dm-log').innerHTML = tableHtml([
+      { label: 'When', html: r => niceDate(r.Timestamp), cls: 'nowrap' },
+      { label: 'By', html: r => '<span class="small">' + esc(r.User) + '</span>' },
+      { label: 'Action', html: r => '<span class="badge ' + (r.Action === 'Reset' ? 'warn' : 'bad') + '">' + esc(r.Action) + '</span>' },
+      { label: 'Record', html: r => esc(r.RecordType) + (r.RecordID ? '<div class="small mono">' + esc(r.RecordID) + '</div>' : '') },
+      { label: 'Details', html: r => '<span class="small">' + esc(r.Details) + '</span>' },
+    ], d.log, { empty: 'Nothing deleted yet.' });
+  };
+  S.refresh = load;
+  await load();
+};
+
+/** Role View access matrix: what each role can do, how many users hold it, and a "view as" link per role. Developer only. */
+function renderAccessMatrix(box, users) {
+  const b = S.boot;
+  if (!box || !b.isDeveloper) return;
+  const roles = Object.keys(b.roles);
+  const count = r => users.filter(u => u.Active && u.Role === r).length;
+  const has = (r, p) => (b.superRoles.indexOf(r) !== -1 && (b.noSuperPerms || []).indexOf(p) === -1) || (b.permRoles[p] || []).indexOf(r) !== -1;
+  const perms = Object.keys(b.permLabels);
+  box.innerHTML = '<div class="card" style="margin-top:18px"><h2>Access by role <span class="muted">Role View · visible to the system developer only</span></h2>' +
+    '<div class="table-wrap"><table class="t matrix"><thead><tr><th>What the role can do</th>' +
+    roles.map(r => '<th>' + esc(b.roles[r]) + '<div class="small muted" style="text-transform:none;letter-spacing:0">' +
+      count(r) + ' user' + (count(r) === 1 ? '' : 's') + '</div>' +
+      (r === b.user.realRole ? '' : '<button class="btn sm ghost" data-viewas="' + r + '">View as</button>') + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    '<tr><td>View Dashboard, Stock on Hand, Dispatch Tracker</td>' + roles.map(() => '<td class="tick-yes">✓</td>').join('') + '</tr>' +
+    '<tr><td>View orders, products and clients</td>' + roles.map(r => (b.viewOnlyRoles || {})[r] ? '<td class="tick-no">—</td>' : '<td class="tick-yes">✓</td>').join('') + '</tr>' +
+    perms.map(p => '<tr><td>' + esc(b.permLabels[p]) + '</td>' +
+      roles.map(r => has(r, p) ? '<td class="tick-yes">✓</td>' : '<td class="tick-no">—</td>').join('') + '</tr>').join('') +
+    '</tbody></table></div>' +
+    '<p class="small muted" style="margin-top:10px">"View as" opens the app exactly as that role sees it. It is read-only, so you can click around safely. Exit from the yellow banner or the Role View menu at the top.</p></div>';
+  box.querySelectorAll('[data-viewas]').forEach(btn => btn.onclick = () => switchRole(btn.dataset.viewas));
+}
+
+/** Add (u = null) or edit an account: Google email, name, role, active. */
+function userForm(u) {
+  const isNew = !u;
+  u = u || { Active: true, Role: '', Email: '', Name: '' };
+  const roleOpts = (isNew ? [['', 'Choose a role…']] : []).concat(Object.keys(S.boot.roles).map(k => [k, S.boot.roles[k]]));
+  const actions = [{ label: 'Cancel' }];
+  actions.push({ label: isNew ? 'Add account' : 'Save', cls: 'primary', onClick: async el => {
+    if (!val(el, 'uf-role')) throw new Error('Choose a role.');
+    await call('saveUser', {
+      Key: isNew ? '' : u.Key, Email: val(el, 'uf-email'), Name: val(el, 'uf-name'),
+      Role: val(el, 'uf-role'), Active: val(el, 'uf-active'),
+    });
+    toast(isNew ? 'Account added. They can sign in with Google now.' : 'Account saved.', 'ok');
+    if (S.refresh) S.refresh();
+  } });
+
+  const tools = [];
+  if (!isNew && !u.IsMe) {
+    if (u.PinLocked) tools.push('<button class="btn sm" type="button" data-tool="unlock">Unlock PIN</button>');
+    if (u.PinRole && u.HasPin) tools.push('<button class="btn sm" type="button" data-tool="resetpin">Reset PIN…</button>');
+    if (u.Sessions) tools.push('<button class="btn sm" type="button" data-tool="signout">Sign out on all devices</button>');
+    tools.push('<button class="btn sm danger" type="button" data-tool="delete">Delete account…</button>');
+  }
+  const m = openModal({
+    title: isNew ? 'Add Google account' : 'Edit account — ' + (u.Name || u.Email),
+    body:
+      '<div class="form-grid">' +
+        field('Google account email', inputHtml('uf-email', u.Email, 'type="email" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="name@gmail.com"' + (u.IsMe ? ' disabled' : '')),
+          'the account they sign in with') +
+        field('Full name', inputHtml('uf-name', u.Name)) +
+        field('Role in this app', selectHtml('uf-role', roleOpts, u.Role, u.IsMe ? 'disabled' : '')) +
+      '</div>' +
+      checkHtml('uf-active', 'Active (can sign in)', u.Active) +
+      '<p class="small muted">Admin, Operations Manager and General Manager create their own PIN the first time a locked step asks for it.</p>' +
+      (u.IsMe ? '<p class="small muted">This is your account: you cannot change your own email or role, or deactivate it.</p>' : '') +
+      (tools.length ? '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--line)">' +
+        '<div class="small muted" style="margin-bottom:6px">Account tools</div><div class="row" style="gap:6px;flex-wrap:wrap">' + tools.join('') + '</div></div>' : ''),
+    actions: actions,
+  });
+  m.el.querySelectorAll('[data-tool]').forEach(b => b.onclick = async () => {
+    const t = b.dataset.tool;
+    if (t === 'delete') { m.close(); setTimeout(() => deleteUserForm(u), 0); return; }
+    if (t === 'resetpin' && !b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Click again to clear their PIN'; return; }
+    b.disabled = true;
+    try {
+      if (t === 'unlock') { await call('unlockUser', { key: u.Key }); toast('PIN unlocked.', 'ok'); }
+      else if (t === 'resetpin') { await call('resetPin', { key: u.Key }); toast('PIN cleared.', 'ok'); }
+      else { const r = await call('signOutUser', { key: u.Key }); toast('Signed out on ' + r.count + ' device' + (r.count === 1 ? '' : 's') + '.', 'ok'); }
+      b.remove();
+      if (S.refresh) S.refresh();
+    } catch (e) { toast(e.message, 'bad'); b.disabled = false; }
+  });
+}
+
+/** Admin deletes an account (asks to type the email to confirm). */
+function deleteUserForm(u) {
+  const name = u.Email || u.LegacyUsername || u.Key;
+  openModal({
+    title: 'Delete account — ' + (u.Name || name),
+    body: '<p>This removes <b>' + esc(name) + '</b> from Users and signs it out on every device. ' +
+      'Records this person made keep their name. To keep the account for later, untick <b>Active</b> instead.</p>' +
+      field('Type ' + name + ' to confirm', inputHtml('du-confirm', '', 'autocomplete="off" autocapitalize="none"')),
+    actions: [{ label: 'Keep it' }, { label: 'Delete account', cls: 'danger', onClick: async el => {
+      if (val(el, 'du-confirm').toLowerCase() !== String(name).toLowerCase()) throw new Error('Type ' + name + ' to confirm.');
+      await call('deleteUser', { key: u.Key });
+      toast('Account deleted.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+}
+
+/* ---------------- Kitchen pull-outs & kitchen inventory (Kitchen.gs) ---------------- */
+
+const PULL_PURPOSES = ['Kitchen prep', 'Event / catering', 'Tasting / sampling', 'Staff meal', 'R&D / recipe test', 'Other'];
+const DIM_OF_BASE = { g: 'mass', ml: 'volume', pc: 'count' };
+const KLOG_TYPES = { LEFTOVER: ['Leftovers recorded', 'info'], USED: ['Used', 'maroon'], DISCARDED: ['Discarded', 'bad'], MOVED: ['Moved to kitchen', ''], RECEIVED: ['From warehouse', 'ok'], RETURNED: ['Back to warehouse', 'ok'] };
+
+/** Whole-number-only fields (sealed units): blocks . , e + - and strips anything that isn't a digit (typed or pasted). */
+function wholeNumbersOnly(root, selector) {
+  root.addEventListener('keydown', e => {
+    if (e.target.matches && e.target.matches(selector) && ['.', ',', 'e', 'E', '+', '-'].indexOf(e.key) !== -1) e.preventDefault();
+  });
+  root.addEventListener('input', e => {
+    if (!e.target.matches || !e.target.matches(selector)) return;
+    const clean = String(e.target.value).split(/[.,]/)[0].replace(/[^0-9]/g, '');   // "2.5" -> "2", never "25"
+    if (clean !== String(e.target.value)) e.target.value = clean;
+  }, true);
+}
+const WHOLE = 'type="number" min="0" step="1" inputmode="numeric" pattern="[0-9]*"';
+
+function unitOptions(dim, sel) {
+  return (U().choices[dim] || []).map(k => '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + esc(unitLabel(k)) + '</option>').join('');
+}
+/** "3 btl (= 2.25 L)" */
+function pulledText(l) {
+  const dim = DIM_OF_BASE[l.BaseUnit];
+  return qty(l.Units) + ' ' + esc(l.Unit) + (dim && num(l.TotalBase) ? ' <span class="muted">(= ' + fmtBase(l.TotalBase, dim) + ')</span>' : '');
+}
+/** Leftovers kept in the kitchen: "1 btl sealed + 300 ml opened" */
+function leftText(l) {
+  const dim = DIM_OF_BASE[l.BaseUnit], bits = [];
+  if (num(l.ReturnedUnits)) bits.push(qty(l.ReturnedUnits) + ' ' + esc(l.Unit) + ' sealed' + (num(l.ToWarehouse) ? ' (' + qty(l.ToWarehouse) + ' back to warehouse)' : ''));
+  if (num(l.LeftoverBase)) bits.push(fmtBase(l.LeftoverBase, dim) + ' opened');
+  return bits.join(' + ') || '<span class="muted">none</span>';
+}
+function usedText(l) {
+  const dim = DIM_OF_BASE[l.BaseUnit];
+  if (l.UsedBase !== '' && l.UsedBase !== null && l.UsedBase !== undefined && dim) return fmtBase(l.UsedBase, dim);
+  return qty(num(l.Units) - num(l.ReturnedUnits)) + ' ' + esc(l.Unit);
+}
+function poItems(po, fn) {
+  return '<div class="po-items">' + (po.lines || []).map(l => '<div><b>' + esc(l.ProductName) + '</b><span>' + fn(l) + '</span></div>').join('') + '</div>';
+}
+/** Kitchen stock of one product: "2 btl sealed · 300 ml opened" */
+function kitchenText(k) {
+  const bits = [];
+  if (k.Sealed) bits.push(qty(k.Sealed) + ' ' + esc(k.Unit) + ' sealed');
+  if (k.OpenedBase) bits.push((k.Content ? fmtBase(k.OpenedBase, k.Content.dim) : qty(k.OpenedBase)) + ' opened');
+  return bits.join(' · ') || '—';
+}
+
+VIEWS.kitchen = async function (v) {
+  let data = null;
+  if (can('kitchen.pullout')) topAction('Pull out to kitchen', () => data && pullOutForm(data));
+  v.innerHTML =
+    '<div class="card"><h2>Waiting for leftovers <span class="muted">pulled out, record what is left after service</span></h2><div id="k-out"></div></div>' +
+    '<div class="card"><h2>Kitchen inventory <span class="muted">belongs to the kitchen · opened stock never goes back · unopened & undamaged units can be returned</span></h2><div id="k-inv"></div></div>' +
+    '<div class="grid grid-2">' +
+      '<div class="card"><h2>Kitchen activity <span class="muted">leftovers, use, discards</span></h2><div id="k-log"></div></div>' +
+      '<div class="card"><h2>Unit converter <span class="muted">measurement library</span></h2><div id="k-conv"></div></div>' +
+    '</div>' +
+    '<div class="card"><h2>Pull-out history</h2><div id="k-hist"></div></div>';
+
+  const render = () => {
+    const out = v.querySelector('#k-out');
+    out.innerHTML = tableHtml([
+      { label: 'Pull-out', cls: 'nowrap', html: r => '<b class="mono">' + esc(r.PullOutID) + '</b><div class="small muted">' + niceDate(r.Date) + '</div>' },
+      { label: 'Items pulled out', html: r => poItems(r, pulledText) },
+      { label: 'Purpose', html: r => esc(r.Purpose) + (r.Notes ? '<div class="small muted">' + esc(r.Notes) + '</div>' : '') },
+      { label: 'By', html: r => '<span class="small">' + esc(r.PulledBy) + '</span>' },
+      { label: '', cls: 'nowrap', html: r => can('kitchen.pullout') ? '<button class="btn sm primary" data-ret="' + esc(r.PullOutID) + '">Record leftovers</button>' : '' },
+    ], data.out, { empty: 'No pull-outs waiting for a leftovers report.' });
+    out.querySelectorAll('[data-ret]').forEach(b => b.onclick = () => returnForm(data.out.find(r => r.PullOutID === b.dataset.ret), load));
+
+    const inv = v.querySelector('#k-inv');
+    inv.innerHTML = tableHtml([
+      { label: 'Product', html: k => '<b>' + esc(k.ProductName) + '</b>' + (k.Content ? '<div class="small muted">' + esc(contentText(k.Content)) + '</div>' : '') },
+      { label: 'Sealed', html: k => k.Sealed ? '<b>' + qty(k.Sealed) + '</b> ' + esc(k.Unit) : '—', r: true, cls: 'nowrap' },
+      { label: 'Opened', html: k => k.OpenedBase ? '<b>' + (k.Content ? fmtBase(k.OpenedBase, k.Content.dim) : qty(k.OpenedBase)) + '</b>' +
+        (k.Content ? '<div class="small muted">≈ ' + qty(roundQ(k.OpenedBase / k.Content.base, 2)) + ' ' + esc(k.Unit) + '</div>' : '') : '—', r: true, cls: 'nowrap' },
+      { label: 'Batches', html: k => '<div class="batches">' + k.batches.map(b => {
+        const cls = b.ExpiryStatus === 'EXPIRED' ? 'bad' : b.ExpiryStatus === 'NEAR_EXPIRY' ? 'warn' : b.ExpiryStatus === 'NO_DATE' ? '' : 'ok';
+        const amt = [b.Sealed ? qty(b.Sealed) + ' sealed' : '', b.OpenedBase && k.Content ? fmtBase(b.OpenedBase, k.Content.dim) + ' opened' : ''].filter(Boolean).join(' + ');
+        return '<span class="batch ' + cls + '" title="LOT ' + esc(b.LotNo) + '"><b>' + (b.BBDate ? niceDate(b.BBDate) : 'No BB') + '</b> · ' + amt +
+          (b.ExpiryStatus === 'EXPIRED' ? ' · expired' : '') + '</span>';
+      }).join('') + '</div>' },
+      { label: '', cls: 'nowrap', html: k => can('kitchen.pullout') ? '<button class="btn sm primary" data-use="' + esc(k.SKU) + '">Use / count</button> ' +
+        (k.Sealed ? '<button class="btn sm" data-kret="' + esc(k.SKU) + '">Return</button> ' : '') + '<button class="btn sm" data-kdisc="' + esc(k.SKU) + '">Discard</button>' : '' },
+    ], data.kitchen, { empty: 'The kitchen holds no stock.' });
+    inv.querySelectorAll('[data-use]').forEach(b => b.onclick = () => kitchenUseForm(data.kitchen.find(k => k.SKU === b.dataset.use), load));
+    inv.querySelectorAll('[data-kret]').forEach(b => b.onclick = () => kitchenReturnForm(data.kitchen.find(k => k.SKU === b.dataset.kret), load));
+    inv.querySelectorAll('[data-kdisc]').forEach(b => b.onclick = () => kitchenDiscardForm(data.kitchen.find(k => k.SKU === b.dataset.kdisc), load));
+
+    v.querySelector('#k-log').innerHTML = tableHtml([
+      { label: 'When', html: l => niceDate(l.Timestamp), cls: 'nowrap' },
+      { label: 'What', html: l => { const t = KLOG_TYPES[l.Type] || [l.Type, '']; return '<span class="badge ' + t[1] + '">' + esc(t[0]) + '</span>'; } },
+      { label: 'Product', html: l => esc(l.ProductName) + (l.Notes ? '<div class="small muted">' + esc(l.Notes) + '</div>' : '') },
+      { label: 'Used', html: l => { const d = DIM_OF_BASE[l.BaseUnit]; return l.UsedBase !== '' && l.UsedBase !== null && d ? '<b>' + fmtBase(l.UsedBase, d) + '</b>' : '—'; }, r: true, cls: 'nowrap' },
+      { label: 'By', html: l => '<span class="small">' + esc(l.User) + '</span>' },
+    ], data.log, { empty: 'No kitchen activity yet.' });
+
+    v.querySelector('#k-hist').innerHTML = tableHtml([
+      { label: 'Pull-out', cls: 'nowrap', html: r => '<b class="mono">' + esc(r.PullOutID) + '</b><div class="small muted">' + niceDate(r.Date) + '</div>' },
+      { label: 'Pulled out', html: r => poItems(r, pulledText) },
+      { label: 'Left after service (kept in kitchen)', html: r => poItems(r, leftText) },
+      { label: 'Used', html: r => poItems(r, l => '<b>' + usedText(l) + '</b>') },
+      { label: 'Purpose', key: 'Purpose' },
+      { label: 'Recorded', html: r => niceDate(r.ReturnedAt) + '<div class="small muted">' + esc(r.ReturnedBy) + '</div>', cls: 'nowrap' },
+    ], data.history, { empty: 'No pull-outs recorded yet.' });
+  };
+
+  const load = async () => {
+    v.querySelector('#k-out').innerHTML = loadingHtml();
+    data = await call('listKitchen');
+    render();
+  };
+  converterHtml(v.querySelector('#k-conv'), () => data ? data.products.concat(data.kitchen.map(k => ({ SKU: k.SKU, Name: k.ProductName, Unit: k.Unit, Content: k.Content })))
+    .filter((p, i, a) => a.findIndex(x => x.SKU === p.SKU) === i) : []);
+  S.refresh = load;
+  await load();
+};
+
+/** Unit converter: any amount -> every unit of the same kind, and how many product units that is. */
+function converterHtml(box, products) {
+  const allUnits = ['mass', 'volume', 'count'].map(dim => '<optgroup label="' + dim + '">' + unitOptions(dim, 'g') + '</optgroup>').join('');
+  box.innerHTML = '<div class="row" style="flex-wrap:nowrap">' + inputHtml('cv-q', 1000, 'type="number" step="any" style="flex:1;min-width:0"') +
+    '<select id="cv-u" style="width:auto">' + allUnits + '</select></div>' +
+    '<div class="field" style="margin-top:10px"><span>Compare with a product <span class="hint">(optional)</span></span><select id="cv-p"><option value="">—</option></select></div>' +
+    '<div id="cv-out" class="conv-out"></div>';
+  const fillProducts = () => {
+    const sel = box.querySelector('#cv-p');
+    if (sel.options.length > 1) return;
+    sel.insertAdjacentHTML('beforeend', productOptionsHtml(products().filter(p => p.Content), p => esc(p.Name) + ' — ' + esc(contentText(p.Content))));
+  };
+  const run = () => {
+    fillProducts();
+    const q = num(box.querySelector('#cv-q').value), u = box.querySelector('#cv-u').value, d = unitDef(u);
+    const out = box.querySelector('#cv-out');
+    if (!d) { out.innerHTML = ''; return; }
+    const base = q * d.f;
+    let html = (U().choices[d.dim] || []).map(k => '<div' + (k === u ? ' class="on"' : '') + '><b>' + qty(roundQ(base / U().defs[k].f, 4)) + '</b> ' + esc(unitLabel(k)) + '</div>').join('');
+    const p = products().find(x => x.SKU === box.querySelector('#cv-p').value);
+    if (p && p.Content) {
+      html += p.Content.dim === d.dim
+        ? '<div class="prod"><b>' + qty(roundQ(base / p.Content.base, 3)) + '</b> ' + esc(p.Unit) + ' of ' + esc(p.Name) + ' <span class="muted">(1 ' + esc(p.Unit) + ' = ' + esc(p.Content.label) + ')</span></div>'
+        : '<div class="prod muted">' + esc(p.Name) + ' is measured by ' + p.Content.dim + ', not ' + d.dim + '.</div>';
+    }
+    out.innerHTML = html;
+  };
+  ['cv-q', 'cv-u', 'cv-p'].forEach(id => { box.querySelector('#' + id).addEventListener('input', run); box.querySelector('#' + id).addEventListener('change', run); });
+  run();
+}
+
+/** Pull-out form: several products, sealed units from the warehouse. */
+function pullOutForm(data) {
+  const prods = data.products;
+  if (!prods.length) { toast('No warehouse stock to pull out.', 'bad'); return; }
+  const label = p => esc(p.Name) + ' — ' + qty(p.Available) + ' ' + esc(p.Unit) + ' in warehouse';
+  const prodOptions = '<option value="">Select product…</option>' + productOptionsHtml(prods, label);
+  const lineHtml = () => '<div class="line po-line">' +
+    '<label class="field wide"><span>Product</span><select class="l-sku">' + prodOptions + '</select></label>' +
+    '<label class="field"><span>Sealed units</span><input ' + WHOLE + ' class="l-units" placeholder="0"></label>' +
+    '<button class="icon-btn l-del" type="button" title="Remove line">×</button>' +
+    '<div class="l-info small muted"></div></div>';
+  const m = openModal({
+    title: 'Pull out to kitchen', wide: true,
+    body: '<div class="alert info">Pulled-out stock moves into <b>kitchen inventory</b>. Opened stock stays in the kitchen; only <b>unopened, undamaged</b> units can be returned to the warehouse.</div>' +
+      pullSuggestHtml(prods) +
+      '<div class="lines-ed pullout" id="po-lines">' + lineHtml() + '</div>' +
+      '<div class="row"><button class="btn sm" id="po-add" type="button">+ Add product</button><span class="spacer"></span><span class="small muted" id="po-count"></span></div>' +
+      '<hr class="sep"><div class="form-grid">' + field('Purpose', selectHtml('po-purpose', PULL_PURPOSES, PULL_PURPOSES[0])) +
+      field('Notes', inputHtml('po-notes', '', 'placeholder="e.g. Dinner service, Event at Harbor View"')) + '</div>',
+    actions: [{ label: 'Cancel' }, { label: 'Pull out', cls: 'primary', onClick: async el => {
+      const lines = [];
+      el.querySelectorAll('.po-line').forEach(row => {
+        const sku = row.querySelector('.l-sku').value;
+        if (sku) lines.push({ sku: sku, units: row.querySelector('.l-units').value || 0 });
+      });
+      if (!lines.length) throw new Error('Choose at least one product.');
+      const r = await call('pullOut', { lines: lines, purpose: val(el, 'po-purpose'), notes: val(el, 'po-notes') });
+      toast(r.pullOutId + ' recorded (' + r.lines + ' product' + (r.lines === 1 ? '' : 's') + '), now in kitchen inventory.', 'ok');
+      if (S.refresh) S.refresh();
+    } }],
+  });
+  const el = m.el, linesEl = el.querySelector('#po-lines');
+  wholeNumbersOnly(linesEl, '.l-units');
+  const updateLine = row => {
+    const p = prods.find(x => x.SKU === row.querySelector('.l-sku').value);
+    const info = row.querySelector('.l-info');
+    if (!p) { info.innerHTML = ''; return; }
+    const units = num(row.querySelector('.l-units').value);
+    const bits = [qty(p.Available) + ' ' + esc(p.Unit) + ' in warehouse'];
+    if (p.KitchenSealed || p.KitchenOpened) bits.push('kitchen already has ' + [p.KitchenSealed ? qty(p.KitchenSealed) + ' sealed' : '', p.KitchenOpened && p.Content ? fmtBase(p.KitchenOpened, p.Content.dim) + ' opened' : ''].filter(Boolean).join(' + '));
+    bits.push(p.Content ? esc(contentText(p.Content)) : '<span style="color:var(--warn)">no content per unit set</span>');
+    if (p.NextBB) bits.push('takes LOT ' + esc(p.NextLotNo || '—') + ' first (BB ' + niceDate(p.NextBB) + ')' + (p.NearExpiry ? ' <span class="badge warn">near expiry</span>' : ''));
+    let warn = '';
+    if (units > p.Available) warn += ' · <b style="color:var(--bad)">only ' + qty(p.Available) + ' in warehouse</b>';
+    if (Array.prototype.filter.call(linesEl.querySelectorAll('.l-sku'), s => s.value === p.SKU).length > 1) warn += ' · <b style="color:var(--bad)">listed twice</b>';
+    info.innerHTML = bits.join(' · ') + (p.Content && units ? ' · going out: <b style="color:var(--ink)">' + fmtBase(units * p.Content.base, p.Content.dim) + '</b>' : '') + warn;
+  };
+  const updateAll = () => {
+    linesEl.querySelectorAll('.po-line').forEach(updateLine);
+    const n = Array.prototype.filter.call(linesEl.querySelectorAll('.l-sku'), s => s.value).length;
+    el.querySelector('#po-count').textContent = n ? n + ' product' + (n === 1 ? '' : 's') : '';
+  };
+  el.querySelector('#po-add').onclick = () => { linesEl.insertAdjacentHTML('beforeend', lineHtml()); updateAll(); };
+  // Suggested near-expiry products: tap to add (or go to) its line
+  el.querySelectorAll('[data-suggest]').forEach(b => b.onclick = () => {
+    const sku = b.dataset.suggest;
+    let row = Array.prototype.find.call(linesEl.querySelectorAll('.po-line'), r => r.querySelector('.l-sku').value === sku) ||
+      Array.prototype.find.call(linesEl.querySelectorAll('.po-line'), r => !r.querySelector('.l-sku').value);
+    if (!row) { linesEl.insertAdjacentHTML('beforeend', lineHtml()); row = linesEl.lastElementChild; }
+    row.querySelector('.l-sku').value = sku;
+    b.classList.add('added');
+    b.querySelector('i').textContent = '✓ Added';
+    updateAll();
+    row.scrollIntoView({ block: 'center' });
+    row.querySelector('.l-units').focus();
+  });
+  linesEl.addEventListener('click', e => {
+    if (e.target.classList.contains('l-del') && linesEl.querySelectorAll('.po-line').length > 1) { e.target.closest('.po-line').remove(); updateAll(); }
+  });
+  linesEl.addEventListener('input', updateAll);
+  linesEl.addEventListener('change', updateAll);
+  updateAll();
+}
+
+/** "Use first" list on the pull-out form: products whose next lot is near expiry, soonest first. */
+function pullSuggestHtml(prods) {
+  const near = prods.filter(p => p.NearExpiry && p.NextBB)
+    .sort((a, b) => String(a.NextBB).localeCompare(String(b.NextBB))).slice(0, 12);
+  if (!near.length) return '';
+  const days = p => p.DaysToExpiry === null || p.DaysToExpiry === undefined ? '' : p.DaysToExpiry <= 0 ? 'expires today' : p.DaysToExpiry + ' day' + (p.DaysToExpiry === 1 ? '' : 's') + ' left';
+  return '<div class="suggest-box"><div class="suggest-head">⚠ Use these first: near expiry</div>' +
+    near.map(p => '<button type="button" class="suggest-item" data-suggest="' + esc(p.SKU) + '"><b>' + esc(p.Name) + '</b>' +
+      '<span>BB ' + niceDate(p.NextBB) + ' · ' + esc(days(p)) + ' · ' + qty(p.NextQty) + ' ' + esc(p.Unit) + ' in LOT ' + esc(p.NextLotNo || '—') + '</span>' +
+      '<i>+ Add</i></button>').join('') + '</div>';
+}
+
+/** Leftovers report: per product, still sealed + opened leftover. Both stay in kitchen inventory. */
+function returnForm(po, after) {
+  const rows = po.lines || [];
+  const m = openModal({
+    title: 'Record leftovers · ' + po.PullOutID, wide: true,
+    body: '<div class="alert info">Leftovers stay in <b>kitchen inventory</b>. Opened leftovers never go back to the warehouse; sealed units can, if unopened and undamaged.</div>' +
+      '<div class="kv"><div><span>When</span><b>' + niceDate(po.Date) + '</b></div><div><span>Purpose</span><b>' + esc(po.Purpose || '—') + '</b></div>' +
+      '<div><span>Pulled out by</span><b class="small">' + esc(po.PulledBy) + '</b></div><div><span>Products</span><b>' + rows.length + '</b></div></div><hr class="sep">' +
+      '<div class="table-wrap"><table class="t ret-t"><tr><th>Product</th><th>Pulled out</th><th>Still sealed</th><th>Back to warehouse</th><th>Opened leftover (weigh / measure)</th><th class="r">Used</th></tr>' +
+      rows.map(l => {
+        const dim = DIM_OF_BASE[l.BaseUnit];
+        return '<tr data-line="' + num(l.LineNo) + '"><td><b>' + esc(l.ProductName) + '</b></td><td class="small">' + pulledText(l) + '</td>' +
+          '<td><input ' + WHOLE + ' class="r-units" max="' + num(l.Units) + '" value="0" style="width:80px"> <span class="small muted">of ' + qty(l.Units) + '</span></td>' +
+          '<td><input ' + WHOLE + ' class="r-wh" value="0" style="width:80px" title="Sealed units that are unopened and undamaged"></td>' +
+          '<td>' + (dim && num(l.ContentBase) ? '<div class="row" style="flex-wrap:nowrap;gap:6px"><input type="number" class="r-q" min="0" step="any" placeholder="0" style="width:100px">' +
+            '<select class="r-u" style="width:auto">' + unitOptions(dim, l.BaseUnit) + '</select></div>' : '<span class="small muted">no content per unit set</span>') + '</td>' +
+          '<td class="r nowrap r-used"></td></tr>';
+      }).join('') + '</table></div>' +
+      '<label class="check" id="rt-ok-w" hidden><input type="checkbox" id="rt-ok"> <span>I checked: the units going back to the warehouse are <b>unopened and undamaged</b>.</span></label>' +
+      field('Notes', inputHtml('rt-notes', '', 'placeholder="e.g. kept in Chiller 1, covered"')),
+    actions: [{ label: 'Cancel' }, { label: 'Nothing left — all used', onClick: async el => {
+      await call('returnPullOut', { pullOutId: po.PullOutID, allUsed: true, notes: val(el, 'rt-notes') });
+      toast('Recorded: everything was used.', 'ok'); if (after) after();
+    } }, { label: 'Save leftovers', cls: 'primary', onClick: async el => {
+      const lines = Array.prototype.map.call(el.querySelectorAll('tr[data-line]'), tr => ({
+        lineNo: tr.dataset.line,
+        unopenedUnits: tr.querySelector('.r-units').value || 0,
+        returnUnits: tr.querySelector('.r-wh').value || 0,
+        leftoverQty: tr.querySelector('.r-q') ? tr.querySelector('.r-q').value || 0 : 0,
+        leftoverUnit: tr.querySelector('.r-u') ? tr.querySelector('.r-u').value : '',
+      }));
+      const back = lines.reduce((s, l) => s + num(l.returnUnits), 0);
+      if (back && !el.querySelector('#rt-ok').checked) throw new Error('Tick the box to confirm the units going back are unopened and undamaged.');
+      await call('returnPullOut', { pullOutId: po.PullOutID, lines: lines, confirmUndamaged: !!back, notes: val(el, 'rt-notes') });
+      toast('Leftovers saved' + (back ? '; ' + back + ' unit(s) back to the warehouse' : ' to kitchen inventory') + '.', 'ok'); if (after) after();
+    } }],
+  });
+  const el = m.el;
+  wholeNumbersOnly(el, '.r-units');
+  wholeNumbersOnly(el, '.r-wh');
+  const calc = () => {
+    el.querySelector('#rt-ok-w').hidden = !Array.prototype.some.call(el.querySelectorAll('.r-wh'), x => num(x.value) > 0);
+    calcRows();
+  };
+  const calcRows = () => el.querySelectorAll('tr[data-line]').forEach(tr => {
+    const l = rows.find(x => num(x.LineNo) === num(tr.dataset.line));
+    const dim = DIM_OF_BASE[l.BaseUnit], cb = num(l.ContentBase);
+    const back = num(tr.querySelector('.r-units').value);
+    const wh = num(tr.querySelector('.r-wh').value);
+    const cell = tr.querySelector('.r-used');
+    if (wh > back) { cell.innerHTML = '<b style="color:var(--bad)">back to warehouse > still sealed</b>'; return; }
+    if (!dim || !cb) { cell.innerHTML = '<b>' + qty(num(l.Units) - back) + ' ' + esc(l.Unit) + '</b>'; return; }
+    const left = tr.querySelector('.r-q') ? num(toBase(tr.querySelector('.r-q').value, tr.querySelector('.r-u').value)) : 0;
+    const used = (num(l.Units) - back) * cb - left;
+    cell.innerHTML = back > num(l.Units) ? '<b style="color:var(--bad)">too many</b>' : used < -0.0005 ? '<b style="color:var(--bad)">leftover too high</b>' : '<b>' + fmtBase(used, dim) + '</b>';
+  });
+  el.addEventListener('input', calc);
+  el.addEventListener('change', calc);
+  calc();
+}
+
+/** Use / count: sealed units opened now + what is left of the opened stock -> used. */
+function kitchenUseForm(k, after) {
+  const c = k.Content, dim = c ? c.dim : null;
+  const m = openModal({
+    title: 'Use / count · ' + k.ProductName,
+    body: '<div class="kv"><div><span>In the kitchen now</span><b>' + kitchenText(k) + '</b></div>' + (c ? '<div><span>Content per unit</span><b>' + esc(contentText(c)) + '</b></div>' : '') + '</div><hr class="sep">' +
+      '<div class="form-grid">' +
+        field('Sealed units opened', '<input id="ku-open" ' + WHOLE + ' value="0" max="' + k.Sealed + '">', '(of ' + qty(k.Sealed) + ' sealed)') +
+        (c ? '<div class="field"><span>Opened amount left now <span class="hint">(weigh / measure)</span></span><div class="row" style="flex-wrap:nowrap">' +
+          inputHtml('ku-left', roundQ(k.OpenedBase, 3), 'type="number" min="0" step="any" style="flex:1;min-width:0"') + '<select id="ku-unit" style="width:auto">' + unitOptions(dim, c.baseUnit) + '</select></div></div>' : '') +
+      '</div><div id="ku-sum" class="alert info"></div>' + field('Notes', inputHtml('ku-notes', '', 'placeholder="e.g. Lunch service"')),
+    actions: [{ label: 'Cancel' }, { label: 'Save', cls: 'primary', onClick: async el => {
+      const r = await call('kitchenUse', { sku: k.SKU, openUnits: val(el, 'ku-open') || 0, leftQty: c ? val(el, 'ku-left') : '', leftUnit: c ? val(el, 'ku-unit') : '', notes: val(el, 'ku-notes') });
+      toast('Recorded. Used: ' + r.usedLabel + '.', 'ok'); if (after) after();
+    } }],
+  });
+  const el = m.el;
+  wholeNumbersOnly(el, '#ku-open');
+  const sum = () => {
+    const box = el.querySelector('#ku-sum');
+    const opened = num(val(el, 'ku-open'));
+    if (!c) { box.innerHTML = 'Used: <b>' + qty(opened) + ' ' + esc(k.Unit) + '</b>'; return; }
+    const left = num(toBase(val(el, 'ku-left'), val(el, 'ku-unit')));
+    const used = opened * c.base + k.OpenedBase - left;
+    box.innerHTML = opened > k.Sealed ? '<b style="color:var(--bad)">Only ' + qty(k.Sealed) + ' sealed in the kitchen</b>'
+      : used < -0.0005 ? '<b style="color:var(--bad)">Left now is more than there was</b>'
+      : 'Used: <b>' + fmtBase(used, dim) + '</b> · kitchen keeps ' + qty(k.Sealed - opened) + ' sealed + ' + fmtBase(left, dim) + ' opened';
+  };
+  el.addEventListener('input', sum); el.addEventListener('change', sum); sum();
+}
+
+/** Kitchen inventory -> warehouse: unopened, undamaged sealed units only. */
+function kitchenReturnForm(k, after) {
+  openModal({
+    title: 'Return to warehouse · ' + k.ProductName,
+    body: '<div class="alert info">Only <b>sealed, unopened and undamaged</b> units can go back to sellable stock. Expired batches stay out.</div>' +
+      '<div class="kv"><div><span>Sealed in the kitchen</span><b>' + qty(k.Sealed) + ' ' + esc(k.Unit) + '</b></div></div><hr class="sep">' +
+      field('Units to return', '<input id="kr-units" ' + WHOLE + ' value="' + k.Sealed + '" max="' + k.Sealed + '">', '(of ' + qty(k.Sealed) + ')') +
+      '<label class="check"><input type="checkbox" id="kr-ok"> <span>I checked: these units are <b>unopened and undamaged</b>.</span></label>' +
+      field('Notes', inputHtml('kr-notes', '', 'placeholder="e.g. event cancelled, not needed"')),
+    onOpen: el => wholeNumbersOnly(el, '#kr-units'),
+    actions: [{ label: 'Cancel' }, { label: 'Return to warehouse', cls: 'primary', onClick: async el => {
+      if (!el.querySelector('#kr-ok').checked) throw new Error('Tick the box to confirm the units are unopened and undamaged.');
+      const r = await call('kitchenReturn', { sku: k.SKU, units: val(el, 'kr-units'), confirm: true, notes: val(el, 'kr-notes') });
+      toast(r.returned + ' unit(s) back in the warehouse.', 'ok'); if (after) after();
+    } }],
+  });
+}
+
+function kitchenDiscardForm(k, after) {
+  const c = k.Content, dim = c ? c.dim : null;
+  openModal({
+    title: 'Discard kitchen stock · ' + k.ProductName,
+    body: '<div class="kv"><div><span>In the kitchen now</span><b>' + kitchenText(k) + '</b></div></div><hr class="sep">' +
+      '<div class="form-grid">' +
+        (k.Sealed ? field('Sealed units', '<input id="kd-units" ' + WHOLE + ' value="0" max="' + k.Sealed + '">', '(of ' + qty(k.Sealed) + ')') : '') +
+        (c && k.OpenedBase ? '<div class="field"><span>Opened amount</span><div class="row" style="flex-wrap:nowrap">' +
+          inputHtml('kd-q', '', 'type="number" min="0" step="any" style="flex:1;min-width:0" placeholder="0"') + '<select id="kd-u" style="width:auto">' + unitOptions(dim, c.baseUnit) + '</select></div></div>' : '') +
+      '</div>' + field('Reason', '<textarea id="kd-notes" placeholder="e.g. spoiled, past opened shelf life, dropped"></textarea>'),
+    onOpen: el => wholeNumbersOnly(el, '#kd-units'),
+    actions: [{ label: 'Cancel' }, { label: 'Discard', cls: 'danger', onClick: async el => {
+      await call('kitchenDiscard', { sku: k.SKU, sealedUnits: val(el, 'kd-units') || 0, openedQty: val(el, 'kd-q') || 0, openedUnit: val(el, 'kd-u'), notes: val(el, 'kd-notes') });
+      toast('Discarded from kitchen inventory.', 'ok'); if (after) after();
+    } }],
+  });
+}
+</script>
